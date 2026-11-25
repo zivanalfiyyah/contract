@@ -39,7 +39,8 @@ const baseContract = (): Contract => ({
 {
   const app = fs.readFileSync(path.join(here, "..", "src", "App.tsx"), "utf8");
   const from = app.indexOf("{editPartyModalContract && (");
-  const to = app.indexOf("{renewSource && (", from);
+  // Penanda akhir: blok modal berikutnya (modal Perpanjang Kontrak sudah dihapus).
+  const to = app.indexOf("{addendumSource && (", from);
   assert.ok(from > 0 && to > from, "blok modal Edit Data Pihak & Kontrak tidak ditemukan di App.tsx");
   const modal = app.slice(from, to);
 

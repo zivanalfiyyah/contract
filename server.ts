@@ -6245,6 +6245,25 @@ app.get("/api/contracts/:id/view-pdf", requireAuth, async (req: AuthedRequest, r
   } catch (err: any) {
     return res.status(err?.status || 500).json({ error: err?.message || "Gagal membaca berkas." });
   }
+  // Cetak untuk TTD basah (?print=1): berkas Word dibuat SALINAN BERSIH — semua perubahan diterima, komentar &
+  // daftar penulis dibuang — lalu dikonversi ke PDF. Berkas master (Track Changes + komentar) TIDAK diubah.
+  if (!loaded.isPdf && req.query.print === "1" && sniffFormat(loaded.buf, loaded.fileName) === "docx") {
+    const clean = await buildExternalCopy(loaded.buf);
+    const base = loaded.fileName.replace(/\.docx?$/i, "");
+    try {
+      const pdf = await convertedPdfFor(clean);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Content-Disposition", contentDisposition(req.query.download === "1" ? "attachment" : "inline", `${base} (final).pdf`));
+      return res.send(pdf);
+    } catch (err) {
+      logger.warn({ err, contractId: contract.id }, "Konversi PDF gagal — mengirim Word bersih");
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Content-Disposition", contentDisposition("attachment", `${base} (final).docx`));
+      return res.send(clean);
+    }
+  }
   // Berkas non-PDF (Word/gambar) disajikan apa adanya dgn mime aslinya.
   if (!loaded.isPdf) {
     res.setHeader("Content-Type", loaded.mime);

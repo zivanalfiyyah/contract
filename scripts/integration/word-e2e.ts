@@ -208,6 +208,16 @@ ok(fin.status === "FullyApproved", "10 Review Final disetujui → Proses TTD (Fu
 // Berkas untuk TTD yang dapat dilihat pihak luar harus bersih
 const signDoc = await legal.call("GET", `/api/contracts/${cid}/document`);
 ok(signDoc.status === 200, "10 dokumen siap TTD dapat diunduh internal", signDoc.status);
+// Cetak untuk TTD basah: versi bersih; master tidak berubah
+const masterBefore = (await legal.call("GET", `/api/contracts/${cid}/review-doc/file?kind=marked`)).data as Buffer;
+const printOut = await legal.call("GET", `/api/contracts/${cid}/view-pdf?download=1&print=1`);
+const pct = String(printOut.headers.get("content-type"));
+let printClean = false;
+if (pct.includes("pdf")) printClean = (printOut.data as Buffer).subarray(0, 4).toString() === "%PDF";
+else { const pi = await inspect(printOut.data as Buffer); printClean = !pi.hasMarkup && !pi.comments; }
+const masterAfterPrint = (await legal.call("GET", `/api/contracts/${cid}/review-doc/file?kind=marked`)).data as Buffer;
+ok(printOut.status === 200 && printClean, "10 unduhan TTD basah = versi final bersih", { status: printOut.status, pct });
+ok(Buffer.compare(masterBefore, masterAfterPrint) === 0, "10 mencetak tidak mengubah berkas master (Track Changes & komentar tetap)");
 const tlEnd = (await legal.get(`/api/contracts/${cid}/tracklog`)).data.entries || [];
 ok(tlEnd.some((e: any) => e.after === "45" && e.authorSide === "external") && tlEnd.some((e: any) => e.after === "data dan dokumen"), "10 Tracklog akhir memuat perubahan internal & eksternal", tlEnd.map((e: any) => `${e.authorSide}:${e.before}->${e.after}`));
 

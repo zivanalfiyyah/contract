@@ -5049,7 +5049,7 @@ function LegalSigningPanel({ contract: lc, currentUser, canManage = true, onChan
       {/* Proses TTD = hanya pemicu: pilih TTD basah atau TTD digital */}
       {mode === null && canManage && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <button onClick={() => { window.open(`/api/contracts/${lc.id}/view-pdf?download=1`, "_blank", "noopener"); setChoice("wet"); }}
+          <button onClick={() => { window.open(`/api/contracts/${lc.id}/view-pdf?download=1&print=1`, "_blank", "noopener"); setChoice("wet"); }}
             className="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5">
             <Download className="w-4 h-4" /> Download PDF untuk TTD basah
           </button>

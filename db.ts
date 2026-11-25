@@ -87,6 +87,10 @@ const COLLECTIONS: ColSpec[] = [
   { table: "legal_jobs", key: "id", prop: "legalJobs" },
   // Link formulir eksternal, satu per tenant (PK = tenantId, bukan id).
   { table: "legal_form_links", key: "tenantId", prop: "legalFormLinks" },
+  // Tracklog: riwayat perubahan dokumen yang disimpan TERPISAH dari markup Track Changes di dalam berkas
+  // (tetap ada walau dokumen diterjemahkan / markup diterima / struktur berubah). Append-only — tidak pernah
+  // dihapus oleh aplikasi. Lihat tracklog.ts & src/types.ts (TracklogEntry).
+  { table: "tracklog_entries", key: "id", prop: "tracklogEntries" },
 ];
 
 // --- Schema bootstrap ---------------------------------------------------
@@ -117,6 +121,8 @@ async function bootstrapSchema(client: PoolClient) {
     CREATE TABLE IF NOT EXISTS budgets (id TEXT PRIMARY KEY, data JSONB NOT NULL, seq BIGSERIAL);
     CREATE TABLE IF NOT EXISTS legal_jobs (id TEXT PRIMARY KEY, data JSONB NOT NULL, seq BIGSERIAL);
     CREATE TABLE IF NOT EXISTS legal_form_links ("tenantId" TEXT PRIMARY KEY, data JSONB NOT NULL, seq BIGSERIAL);
+    CREATE TABLE IF NOT EXISTS tracklog_entries (id TEXT PRIMARY KEY, data JSONB NOT NULL, seq BIGSERIAL);
+    CREATE INDEX IF NOT EXISTS tracklog_entries_contract_idx ON tracklog_entries ((data->>'contractId'));
     CREATE TABLE IF NOT EXISTS categories (
       "tenantId" TEXT NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL,
       PRIMARY KEY ("tenantId", name)

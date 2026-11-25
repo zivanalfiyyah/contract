@@ -480,7 +480,8 @@ export interface Contract {
   ocrText?: string; // Teks lengkap hasil OCR dari dokumen scan/hardcopy
   ocrSimulated?: boolean; // true jika hasil OCR berasal dari mode simulasi (tanpa API key AI)
   lastReminderDate?: string; // Tanggal (YYYY-MM-DD) terakhir reminder proaktif dikirim — cegah notifikasi duplikat per hari
-  renewedFromId?: string; // id kontrak asal jika ini adalah draft perpanjangan — mencegah duplikasi draft renew
+  /** @deprecated Fitur Perpanjang Kontrak sudah dihapus. Field dibiarkan agar data lama tetap terbaca. */
+  renewedFromId?: string;
   // id kontrak INDUK yang diamandemen jika kontrak ini adalah Addendum — beda
   // semantik dari renewedFromId (renew = pengganti baru; addendum = dokumen
   // satelit yang mendokumentasikan pasal berubah, induknya tetap hidup).
@@ -573,6 +574,16 @@ export interface Contract {
   approvalRound?: number;
   /** Waktu ronde review internal berjalan dimulai (diajukan / diajukan ulang). Masukan yang dibuat sebelum ini bukan 'masukan baru'. */
   approvalRoundStartedAt?: string;
+  // ---- Pemisahan markup internal ↔ eksternal (review-isolation.ts) ----
+  // `externalReviewCopy` = salinan bersih ronde eksternal berjalan (master TIDAK pernah dikirim ke eksternal).
+  // `externalUnmerged` = berkas eksternal yang belum bisa digabung otomatis (master tidak diubah, berkas disimpan utuh).
+  externalReviewCopy?: ExternalReviewCopy;
+  externalUnmerged?: { round: number; savedAt: string; by: string; file: StoredDocumentRef; reason: string }[];
+  // ---- Baseline konten sesi review eksternal (content-baseline.ts) ----
+  externalBaseline?: ReviewBaseline & { round: number };
+  // Editor Word reviewer melaporkan perubahan yang BELUM tersimpan ke server (kunci = sesi:reviewer).
+  // Dihapus saat Document Server mengirim berkas (status 2/6) atau menutup tanpa perubahan (status 4).
+  reviewEditorPending?: Record<string, string>;
   approvalSubmittedById?: string;
   approvalSubmittedByName?: string;
   // Pembuat dokumen (untuk menentukan siapa yang menindaklanjuti revisi).
@@ -582,7 +593,8 @@ export interface Contract {
   createdAt: string;
   updatedAt: string;
   reminderDaysBefore: number; // Kapan start reminder notifikasi (e.g. 30 hari sebelum)
-  isAutoRenew: boolean;
+  /** @deprecated Perpanjangan otomatis sudah dihapus bersama fitur Perpanjang Kontrak. */
+  isAutoRenew?: boolean;
   // Review EKSTERNAL via token link (pihak kedua tanpa akun): token acak rahasia,
   // opsional kadaluarsa, dan catatan "OK/Setuju" dari tamu eksternal. Dipakai
   // SEBELUM matriks approval — pihak kedua bisa komentar/coret klausul atau setuju.
@@ -695,6 +707,74 @@ export interface ContractApprovalStep {
   // berubah pada setiap penyuntingan apa pun, jadi lama-menunggu yang dihitung
   // darinya akan ter-reset tanpa sebab dan SLA-nya jadi bohong.
   startedAt?: string;
+  // ---- Baseline & validitas approval (content-baseline.ts) ----
+  /** Snapshot konten dokumen saat giliran reviewer ini dimulai. Tombol Disetujui aktif bila konten SAAT INI sama persis. */
+  baseline?: ReviewBaseline;
+  /** Cakupan review reviewer ini: kunci bagian (pasal) yang ia tanggung. Kosong = seluruh dokumen. */
+  scope?: string[];
+  /** Snapshot konten yang ia setujui (seluruh dokumen + per bagian) — dasar menilai apakah approval masih berlaku. */
+  approvedSnapshot?: { hash: string; sections: Record<string, string>; documentVersion?: number; at: string };
+  /** Approval dibawa dari ronde sebelumnya karena bagian dalam cakupannya tidak berubah. */
+  carriedOver?: { fromRound: number; approvedAt: string; reason: string };
+}
+
+/** Sidik konten dokumen pada satu titik (tampilan final: semua perubahan terlacak dianggap diterima). */
+export interface ReviewBaseline {
+  hash: string;
+  length: number;
+  capturedAt: string;
+  documentVersion?: number;
+  /** Sesi yang memiliki baseline ini (internal: "int:<ronde>:<stepId>", eksternal: "ext:<ronde>"). */
+  session: string;
+  /** Sidik per bagian (pasal) — untuk menunjukkan bagian mana yang berubah. */
+  sections?: Record<string, string>;
+}
+
+export interface ExternalReviewCopy {
+  round: number;
+  /** Versi master saat ronde dibuka + berkasnya (dasar penggabungan; tidak berubah selama ronde). */
+  masterVersion: number;
+  masterFile: StoredDocumentRef;
+  /** Salinan bersih yang pertama kali dikirim ke tamu. */
+  baselineFile: StoredDocumentRef;
+  /** Berkas yang sedang dikerjakan tamu (baseline + markup eksternal terbaru). */
+  workFile: StoredDocumentRef;
+}
+
+/**
+ * Tracklog — riwayat perubahan yang disimpan TERPISAH dari markup editor (Track Changes di dalam .docx).
+ * Tetap ada walau markup asli hilang (diterjemahkan, diterima, struktur berubah). Hanya untuk internal.
+ */
+export interface TracklogEntry {
+  id: string;
+  tenantId: string;
+  contractId: string;
+  kind: "insert" | "delete" | "replace" | "format" | "event";
+  /** Teks sebelum & sesudah perubahan (kosong untuk sisipan/hapusan murni). */
+  before: string;
+  after: string;
+  author: string;
+  authorSide: "internal" | "external" | "system";
+  /** Waktu perubahan menurut server (saat tercatat), plus tanggal di berkas Word bila ada (informasi saja). */
+  at: string;
+  docDate?: string;
+  documentVersion?: number;
+  /** Lokasi saat dicatat. */
+  location: {
+    paragraphIndex?: number;
+    paragraphText?: string;
+    /** Judul pasal/bagian terdekat. */
+    section?: string;
+    clauseId?: string;
+    /** Konteks sebelum/sesudah teks yang berubah (untuk mencari ulang lokasinya). */
+    prefix?: string;
+    suffix?: string;
+  };
+  language?: "id" | "en";
+  source: "editor" | "external-merge" | "clause-edit" | "suggestion" | "translate" | "word-language";
+  /** Id markup di berkas Word (w:id) saat dicatat — hanya petunjuk, bisa berubah. */
+  markupId?: string;
+  note?: string;
 }
 
 export interface ContractApprovalRound {

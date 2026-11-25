@@ -14,6 +14,10 @@ import { isFullAccessRole, ROLE_DEFS, DEFAULT_MENUS_BY_ROLE, isDivisionRole, rol
 import UploadedDocumentWorkspace, { ReadOnlyDocumentView } from "./UploadedDocumentWorkspace";
 import DashboardView from "./DashboardView";
 import ReviewTrackPanel from "./ReviewTrackPanel";
+import { useReviewGate, describeGate } from "./review-gate";
+import ReviewScopePicker from "./ReviewScopePicker";
+import TracklogPanel from "./TracklogPanel";
+import NarrativeCompareModal from "./NarrativeCompareModal";
 import WordLayoutBar from "./WordLayoutBar";
 import { ContractDocumentMarkup, DocxMarkupView, acceptDocxMarkup, type MarkupItem, type MarkupSeed } from "./DocxMarkupReview";
 import DocumentDownloadModal, { buildDocumentDownloadUrl, type SourceDocFormat } from "./DocumentDownloadModal";
@@ -1890,86 +1894,6 @@ function ExternalChangesPanel({ previous, currentClauses, currentDoc }: {
 // Memasangkan pasal dua dokumen (judul sama dulu, sisanya berdasarkan urutan), menandai
 // Tetap / Diubah / Pasal Baru / Dihapus dengan sorotan kata, lalu (opsional) minta AI
 // satu kalimat implikasi per baris yang berubah.
-type MatrixClause = { title: string; text: string };
-function MatrixCompareModal({ oldLabel, newLabel, oldClauses, newClauses, onClose }: { oldLabel: string; newLabel: string; oldClauses: MatrixClause[]; newClauses: MatrixClause[]; onClose: () => void }) {
-  const norm = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
-  const rows = useMemo(() => {
-    const usedOld = new Set<number>();
-    const pairs: { oi: number | null; ni: number | null }[] = [];
-    newClauses.forEach((nc, ni) => {
-      let oi = oldClauses.findIndex((oc, i) => !usedOld.has(i) && norm(oc.title) === norm(nc.title));
-      if (oi < 0 && ni < oldClauses.length && !usedOld.has(ni) && !newClauses.some((x, j) => j !== ni && norm(x.title) === norm(oldClauses[ni].title))) oi = ni;
-      if (oi >= 0) usedOld.add(oi);
-      pairs.push({ oi: oi >= 0 ? oi : null, ni });
-    });
-    oldClauses.forEach((_, oi) => { if (!usedOld.has(oi)) pairs.push({ oi, ni: null }); });
-    return pairs.map((p, idx) => {
-      const o = p.oi !== null ? oldClauses[p.oi] : null, n = p.ni !== null ? newClauses[p.ni] : null;
-      const status = !o ? "baru" : !n ? "dihapus" : norm(o.text) === norm(n.text) && norm(o.title) === norm(n.title) ? "tetap" : "diubah";
-      const parts = o && n && status === "diubah" ? diffWords(o.text, n.text) : null;
-      return { key: String(idx), o, n, oi: p.oi, ni: p.ni, status, parts };
-    });
-  }, [oldClauses, newClauses]);
-  const [notes, setNotes] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [onlyChanged, setOnlyChanged] = useState(false);
-  const [noteErr, setNoteErr] = useState("");
-  const changedCount = rows.filter((r) => r.status !== "tetap").length;
-  const loadNotes = async () => {
-    setBusy(true);
-    try {
-      const body = rows.filter((r) => r.status !== "tetap").map((r) => ({ key: r.key, status: r.status, oldText: r.o?.text || "", newText: r.n?.text || "" }));
-      const res = await fetch("/api/ai/compare-matrix-notes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rows: body }) });
-      const d = await res.json();
-      setNotes(d.notes || {});
-      if (!res.ok) setNoteErr(d.error || "Gagal membuat catatan implikasi");
-    } catch { /* abaikan — tabel tetap terpakai tanpa catatan */ }
-    finally { setBusy(false); }
-  };
-  const badge: Record<string, string> = { tetap: "text-slate-500", diubah: "text-amber-700", baru: "text-emerald-700", dihapus: "text-rose-700" };
-  const label: Record<string, string> = { tetap: "Tetap", diubah: "Diubah", baru: "Pasal Baru", dihapus: "Dihapus" };
-  return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="bg-white text-slate-800 rounded-2xl w-full max-w-7xl h-[90vh] flex flex-col overflow-hidden shadow-2xl">
-        <div className="bg-amber-500 text-white px-6 py-4 flex items-center justify-between gap-3">
-          <h3 className="font-bold text-lg flex items-center gap-2"><ArrowLeftRight className="w-5 h-5" /> Matriks Sandingan</h3>
-          <div className="flex items-center gap-2 text-xs">
-            <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={onlyChanged} onChange={(e) => setOnlyChanged(e.target.checked)} /> Hanya yang berubah ({changedCount})</label>
-            <button onClick={loadNotes} disabled={busy || changedCount === 0} className="px-3 py-1.5 bg-white text-amber-700 font-bold rounded-lg disabled:opacity-60 cursor-pointer">{busy ? "Menganalisis…" : "Tambah implikasi (AI)"}</button>
-            <button onClick={onClose} className="w-8 h-8 rounded-full bg-white/25 hover:bg-white/40 text-lg leading-none cursor-pointer" aria-label="Tutup">×</button>
-          </div>
-        </div>
-        <div className="flex-1 overflow-auto p-4">
-          <table className="w-full text-xs border-collapse">
-            <thead className="sticky top-0">
-              <tr className="bg-[#003580] text-white text-left">
-                <th className="p-3 w-[9%]">Pasal Pembanding</th>
-                <th className="p-3 w-[28%]">Teks Dokumen Pembanding<div className="font-normal opacity-80 truncate">{oldLabel}</div></th>
-                <th className="p-3 w-[9%]">Pasal Dokumen Ini</th>
-                <th className="p-3 w-[28%]">Teks Dokumen Ini<div className="font-normal opacity-80 truncate">{newLabel}</div></th>
-                <th className="p-3">Status &amp; Implikasi</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.filter((r) => !onlyChanged || r.status !== "tetap").map((r) => (
-                <tr key={r.key} className="border-b border-slate-200 align-top">
-                  <td className="p-3">{r.o ? <>Pasal {(r.oi as number) + 1}<div className="text-slate-500">{r.o.title}</div></> : "-"}</td>
-                  <td className="p-3 leading-relaxed">{r.o ? (r.parts ? r.parts.filter((p) => !p.added).map((p, i) => p.removed ? <mark key={i} className="bg-rose-100 text-rose-800 rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>) : r.o.text) : "-"}</td>
-                  <td className="p-3">{r.n ? <>Pasal {(r.ni as number) + 1}<div className="text-slate-500">{r.n.title}</div></> : "-"}</td>
-                  <td className="p-3 leading-relaxed">{r.n ? (r.parts ? r.parts.filter((p) => !p.removed).map((p, i) => p.added ? <mark key={i} className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>) : (r.status === "baru" ? <mark className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{r.n.text}</mark> : r.n.text)) : "-"}</td>
-                  <td className="p-3"><b className={badge[r.status]}>{label[r.status]}</b>{notes[r.key] ? <div className="mt-1 text-slate-600">{notes[r.key]}</div> : null}</td>
-                </tr>
-              ))}
-              {rows.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-slate-500">Tidak ada pasal untuk dibandingkan.</td></tr>}
-            </tbody>
-          </table>
-        </div>
-        <div className="px-6 py-2.5 bg-slate-100 text-[11px] italic text-slate-500">{noteErr ? <b className="text-rose-600 not-italic mr-2">{noteErr}</b> : null}Catatan implikasi dihasilkan AI — selalu verifikasi dengan dokumen asli sebelum dipakai.</div>
-      </div>
-    </div>
-  );
-}
-
 function ExternalReviewPage({ token }: { token: string }) {
   const [data, setData] = useState<any>(null);
   // Tinjau dengan Track Changes (editor Word): hanya setelah tamu mengisi nama & menekan mulai.
@@ -1980,6 +1904,9 @@ function ExternalReviewPage({ token }: { token: string }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [okDone, setOkDone] = useState(false);
+  // Setuju/OK berbasis konten: aktif bila isi dokumen sama dengan baseline sesi tamu ini.
+  const extGate = useReviewGate(data && !data.locked && !okDone && !data.needCode ? `/api/external-review/${token}/review-session` : null, data?.contract?.updatedAt);
+  const extApproveBlocked = extGate.active && !extGate.canApprove;
   // Active anchored draft: { clauseId, clauseTitle, start, end, quote, kind }
   const [draft, setDraft] = useState<any>(null);
   const [draftText, setDraftText] = useState("");
@@ -2136,7 +2063,7 @@ function ExternalReviewPage({ token }: { token: string }) {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
       });
       const j = await res.json();
-      if (!res.ok) notify(j.error || "Gagal mengirim persetujuan.");
+      if (!res.ok) { notify(j.error || "Gagal mengirim persetujuan."); if (res.status === 409) extGate.refresh(); }
       else { setOkDone(true); setConfirmApprove(false); await load(); }
     } catch { notify("Gagal mengirim persetujuan."); }
     finally { setBusy(false); }
@@ -2307,7 +2234,8 @@ function ExternalReviewPage({ token }: { token: string }) {
           <div className="mt-4 flex flex-col sm:flex-row gap-2 sm:items-center">
             <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Nama Anda (wajib untuk komentar/persetujuan)" disabled={data.locked}
               className="flex-1 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-sm focus:outline-none focus:border-indigo-500 disabled:opacity-50" />
-            <button onClick={approve} disabled={busy || okDone || data.locked}
+            <button onClick={approve} disabled={busy || okDone || data.locked || extApproveBlocked}
+              title={extApproveBlocked ? describeGate(extGate) : undefined}
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-bold rounded-lg cursor-pointer whitespace-nowrap">
               {okDone || data.locked ? "✓ Sudah Disetujui" : "Setuju / OK"}
             </button>
@@ -2319,6 +2247,11 @@ function ExternalReviewPage({ token }: { token: string }) {
               </button>
             )}
           </div>
+          {extApproveBlocked && !data.locked && (
+            <p data-testid="ext-approve-gate-hint" className="text-[11px] text-amber-400 mt-2">
+              {describeGate(extGate)} <b>Setuju / OK</b> hanya untuk dokumen yang tidak Anda ubah; bila perubahan Anda memang diperlukan, gunakan <b>Ajukan Revisi</b>.
+            </p>
+          )}
           {data.locked ? (
             <p className="text-[11px] text-indigo-400 mt-2 flex items-center gap-1.5">
               🔒 <b>Review ini sudah terkunci</b> sejak disetujui — komentar/persetujuan baru butuh akses dibuka kembali oleh pemilik dokumen.
@@ -6942,7 +6875,7 @@ export default function App() {
   const parseCurrencyInput = (raw: string): number => Number(raw.replace(/[^\d]/g, "")) || 0;
 
   // Tanggal selesai wajib setelah tanggal mulai (bukan sama dengan/sebelum) —
-  // dipakai handleCreateContract, handleRegisterDocument, handleSubmitRenew.
+  // dipakai handleCreateContract dan handleRegisterDocument.
   const isEndDateAfterStart = (start: string, end: string): boolean => !start || !end || end > start;
 
   // Nomor urut addendum ("Addendum Kesebelas") — cermin dari daftar yang sama
@@ -7219,7 +7152,6 @@ export default function App() {
   // pernah full approved" — bukan digabung jadi satu.
   // "Berlaku" = Arsip / Distribusi / Aktif (TTD basah sudah diunggah) — lihat
   // isInForce di src/workflow.ts.
-  const isContractRenewable = (c: Contract | null) => !!c && wasEverInForce(c.status);
   const isContractAmendable = (c: Contract | null) => !!c && isInForce(c.status);
 
   // Warna badge status kontrak — satu sumber kebenaran dipakai di semua
@@ -7325,21 +7257,6 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [isDraftDirty]);
 
-  // Renew / Extend Preview State
-  const [renewSource, setRenewSource] = useState<Contract | null>(null);
-  const [renewCompareOpen, setRenewCompareOpen] = useState(false);
-  const [renewForm, setRenewForm] = useState({
-    title: "",
-    startDate: "",
-    endDate: "",
-    contractValue: 0,
-    newDocFile: null as File | null,
-    // Pratinjau nomor dokumen kontrak PENERUS (read-only) — lihat useEffect
-    // di bawah. Server generate ulang secara otoritatif saat submit.
-    documentNumber: "",
-  });
-  const [isRenewSubmitting, setIsRenewSubmitting] = useState(false);
-
   // Modal "Edit Data Pihak & Kontrak" (workspace kontrak individual) —
   // form draft TERPISAH dari selectedContract, supaya "Batal" bisa
   // membatalkan tanpa menyentuh dokumen yang sedang tampil. "Simpan
@@ -7388,6 +7305,8 @@ export default function App() {
   // pilih menentukan urutan approval (id pertama = penanggung jawab 1).
   const [showApproverPicker, setShowApproverPicker] = useState(false);
   const [approverPickerIds, setApproverPickerIds] = useState<string[]>([]);
+  // Cakupan review per reviewer: { [approverId]: [kunci bagian] }. Kosong = seluruh dokumen.
+  const [approverScopes, setApproverScopes] = useState<Record<string, string[]>>({});
   const [isSubmittingReview, setIsSubmittingReview] = useState(false);
   const [isDecidingApproval, setIsDecidingApproval] = useState(false);
   const [approvalDecisionComment, setApprovalDecisionComment] = useState("");
@@ -8361,6 +8280,10 @@ export default function App() {
     onConfirm: (reason) => postContractFlowAction("skip-external-review", { reason },
       "Review eksternal dilewati — kontrak masuk Proses TTD."),
   });
+  // Surat pemutusan tidak melalui review pihak kedua (hanya approval internal) — langsung ke Proses TTD,
+  // pihak eksternal cukup diberi tahu & melihat suratnya.
+  const handleLetterToSigning = () => postContractFlowAction("skip-external-review", { reason: "Surat pemutusan — tanpa review pihak kedua" },
+    "Surat pemutusan masuk Proses TTD.");
 
   // Gaya MS Word: reviewer memblok kalimat di klausul, lalu memilih apakah itu
   // komentar biasa (sorot kuning) atau usulan coret (strikethrough merah).
@@ -9017,23 +8940,6 @@ export default function App() {
       .catch((err) => console.error("Error fetching doc-registration number preview:", err));
   }, [isRegisteringDoc, docRegForm.category, docRegForm.newCategory, docRegForm.docType]);
 
-  // Pratinjau nomor kontrak PENERUS saat modal Perpanjangan terbuka — sama
-  // skema penomoran dgn sumbernya (category/docType), lanjut dari counter
-  // persisten yang sama (lihat generateContractNumber di server.ts).
-  useEffect(() => {
-    if (!renewSource) return;
-    const params = new URLSearchParams({ category: renewSource.category });
-    if (renewSource.docType) params.set("docType", renewSource.docType);
-    if (renewSource.platform) params.set("platform", renewSource.platform);
-    if (renewSource.companyId) params.set("companyId", renewSource.companyId);
-    if ((renewSource as any).operator) params.set("operator", (renewSource as any).operator);
-    fetch(`/api/contracts/generate-number?${params.toString()}`)
-      .then(r => r.json())
-      .then(data => {
-        if (data.contractNumber) setRenewForm(prev => ({ ...prev, documentNumber: data.contractNumber }));
-      })
-      .catch(err => console.error("Error fetching renewal number preview:", err));
-  }, [renewSource]);
 
   // Sama seperti di atas, untuk modal Addendum — docType Addendum punya
   // seri nomor SENDIRI (lihat ADDENDUM_DOC_TYPE di server.ts), terpisah dari
@@ -9842,7 +9748,10 @@ export default function App() {
       const res = await fetch(`/api/contracts/${selectedContract.id}/submit-review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reuseChain ? {} : { approverIds: approverPickerIds }),
+        body: JSON.stringify(reuseChain ? {} : {
+          approverIds: approverPickerIds,
+          scopes: Object.fromEntries(approverPickerIds.map((id) => [id, approverScopes[id] || []])),
+        }),
       });
       const data = await res.json();
       if (data.success) {
@@ -9851,6 +9760,7 @@ export default function App() {
         setDraftSavedSnapshot(JSON.stringify(data.contract));
         setShowApproverPicker(false);
         setApproverPickerIds([]);
+        setApproverScopes({});
         fetchInitialData();
       } else showToast(data.error || "Gagal mengajukan kontrak", "warning");
     } catch {
@@ -9863,26 +9773,25 @@ export default function App() {
   // Approve/reject langkah approval matrix yang sedang giliran approver ybs
   // (dicek server-side; tombol ini hanya tampil kalau currentUser memang
   // approver step yang pending, tapi endpoint tetap divalidasi ulang).
-  // Selama masih ada komentar/usulan revisi internal yang terbuka, tombol Setujui diblokir.
-  // Yang dihitung hanya masukan BARU sejak giliran langkah ini dimulai — track change
-  // lama yang masih tersisa tidak memblokir (Terima/Tolak tidak wajib).
-  const freshInternalMarkup = (c: Contract) => {
-    const step = (c.approvalSteps || []).find((st) => st.decision === "pending");
-    const since = step?.startedAt || c.approvalRoundStartedAt || "";
-    return clauseComments.filter((cc) => cc.contractId === c.id && !cc.parentId && !cc.resolved && !cc.external && (!since || String(cc.createdAt || "") >= since));
-  };
-  const openInternalMarkupCount = selectedContract ? freshInternalMarkup(selectedContract).length : 0;
+  // Disetujui TIDAK lagi bergantung pada jumlah/keberadaan komentar atau track change — lihat internalGate.
+  // Tombol Disetujui ditentukan oleh KONTEN dokumen vs baseline sesi reviewer (bukan jumlah/keberadaan markup).
+  const internalGate = useReviewGate(
+    selectedContract && (selectedContract.status === "OnReview" || selectedContract.status === "FinalReview") ? `/api/contracts/${selectedContract.id}/review-session` : null,
+    `${selectedContract?.id}|${selectedContract?.updatedAt}|${clauseComments.length}`,
+  );
+  const approveBlocked = internalGate.active && !internalGate.canApprove;
+  const approveBlockedHint = describeGate(internalGate);
   const handleApprovalDecision = async (decision: "approved" | "rejected") => {
     if (!selectedContract) return;
-    const openInternal = decision === "approved"
-      ? freshInternalMarkup(selectedContract)
-      : clauseComments.filter((c) => c.contractId === selectedContract.id && !c.parentId && !c.resolved && !c.external);
+    const openInternal = decision === "rejected"
+      ? clauseComments.filter((c) => c.contractId === selectedContract.id && !c.parentId && !c.resolved && !c.external)
+      : [];
     if (decision === "rejected" && !approvalDecisionComment.trim() && openInternal.length === 0) {
       showToast("Tandai dulu bagian yang perlu direvisi di Mode Tinjau (komentar / coret / ganti), atau isi catatan revisi.", "warning");
       return;
     }
-    if (decision === "approved" && openInternal.length > 0) {
-      showToast(`Belum bisa disetujui: ada ${openInternal.length} masukan baru (komentar/usulan revisi) di giliran ini. Pilih "Minta Revisi", atau hapus masukan tersebut.`, "warning");
+    if (decision === "approved" && approveBlocked) {
+      showToast(internalGate.message || "Belum bisa Disetujui: isi dokumen berubah sejak sesi review Anda dimulai. Pilih \"Minta Revisi\".", "warning");
       return;
     }
     setIsDecidingApproval(true);
@@ -9908,7 +9817,10 @@ export default function App() {
         setRevisionRequestOpen(false);
         if (decision === "rejected") setReviewModeOpen(false);
         fetchInitialData();
-      } else showToast(data.error || "Gagal memproses persetujuan", "warning");
+      } else {
+        showToast(data.error || "Gagal memproses persetujuan", "warning");
+        if (res.status === 409) internalGate.refresh();
+      }
     } catch {
       showToast("Gagal memproses persetujuan", "warning");
     } finally {
@@ -10969,102 +10881,6 @@ export default function App() {
     );
   };
 
-  // Open the Extend/Renew preview modal, prefilled with a suggested next period
-  const handleOpenRenewModal = (contract: Contract) => {
-    const startObj = new Date(contract.endDate);
-    startObj.setDate(startObj.getDate() + 1);
-    const endObj = new Date(startObj);
-    endObj.setFullYear(endObj.getFullYear() + 1);
-
-    setRenewSource(contract);
-    setRenewForm({
-      title: `${contract.title} (Perpanjangan ${endObj.getFullYear()})`,
-      startDate: startObj.toISOString().split("T")[0],
-      endDate: endObj.toISOString().split("T")[0],
-      contractValue: contract.contractValue,
-      newDocFile: null,
-      documentNumber: "",
-    });
-    // Siapkan panel banding: sisi A = kontrak lama yang akan berakhir; sisi B
-    // dibiarkan kosong agar user memilih dokumen pembanding dari arsip.
-    setRenewCompareOpen(false);
-    setCompareDocResult(null);
-    setCompareDocLabelA(`Kontrak lama: ${contract.contractNumber}`);
-    setCompareDocA(contractComparableText(contract));
-    setCompareIdA(contract.id);
-    setCompareIdB("");
-    setCompareDocLabelB("");
-    setCompareDocB("");
-  };
-
-  // Submit the renewal: creates a brand-new contract record with its own
-  // (optional) new document, leaving the source contract's document untouched.
-  const handleSubmitRenew = async () => {
-    if (!renewSource) return;
-    if (!renewForm.startDate || !renewForm.endDate) {
-      showToast("Harap isi tanggal mulai dan selesai kontrak baru", "warning");
-      return;
-    }
-    if (!isEndDateAfterStart(renewForm.startDate, renewForm.endDate)) {
-      showToast("Tanggal selesai baru harus setelah tanggal mulai baru", "warning");
-      return;
-    }
-    setIsRenewSubmitting(true);
-    try {
-      let newDocUrl = "";
-      if (renewForm.newDocFile) {
-        const formData = new FormData();
-        formData.append("file", renewForm.newDocFile);
-        const upRes = await fetch("/api/master-contracts/upload", {
-          method: "POST",
-          body: formData,
-        });
-        const upData = await upRes.json();
-        if (upData.url) newDocUrl = upData.url;
-      }
-
-      const res = await fetch(`/api/contracts/${renewSource.id}/renew`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          userId: "u-1",
-          userName: "Ahmad GA",
-          title: renewForm.title,
-          startDate: renewForm.startDate,
-          endDate: renewForm.endDate,
-          contractValue: renewForm.contractValue,
-          masterPdfUrl: newDocUrl || undefined,
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        showToast(
-          `Perpanjangan sukses! Draft baru ${data.contract.contractNumber} telah dibuat, dokumen lama tidak berubah.`,
-          "success",
-        );
-        setRenewSource(null);
-        handleOpenWorkspace(data.contract);
-        setActiveTab("monitoring");
-        fetchInitialData();
-      } else if (res.status === 409 && data.existingContractId) {
-        // A renewal draft already exists — open it instead of letting the
-        // user create a duplicate by clicking "Perpanjang" again.
-        showToast(data.error, "info");
-        setRenewSource(null);
-        const existing = await fetch(`/api/contracts/${data.existingContractId}`).then((r) => r.json());
-        handleOpenWorkspace(existing);
-        setActiveTab("monitoring");
-      } else {
-        showToast(data.error || "Gagal memperpanjang kontrak", "warning");
-      }
-    } catch (err) {
-      console.error(err);
-      showToast("Gagal memperpanjang kontrak", "warning");
-    } finally {
-      setIsRenewSubmitting(false);
-    }
-  };
-
   // Pasal addendum = cascade dari Template "Addendum / Amandemen" (kalau
   // tenant sudah mengonfigurasinya lewat Konfigurasi > Master Data + Library
   // Klausul, mekanisme yang SAMA dipakai kontrak baru — tidak ada UI baru)
@@ -11134,7 +10950,7 @@ export default function App() {
     }
     // startDate addendum default ke hari ini di server (lihat POST
     // /:id/addendum) — validasi terhadap itu di sini, konsisten dengan
-    // handleCreateContract/handleRegisterDocument/handleSubmitRenew yang
+    // handleCreateContract/handleRegisterDocument yang
     // sudah pakai isEndDateAfterStart.
     const todayStr = new Date().toISOString().split("T")[0];
     if (!isEndDateAfterStart(todayStr, addendumForm.endDate)) {
@@ -13708,6 +13524,8 @@ export default function App() {
 
   // Asisten Hukum (drawer di editor)
   const [lawyerOpen, setLawyerOpen] = useState(false);
+  // Panel Tracklog (internal): riwayat perubahan terpisah dari markup editor.
+  const [tracklogOpen, setTracklogOpen] = useState(false);
   const [lawyerQ, setLawyerQ] = useState("");
   const [lawyerBusy, setLawyerBusy] = useState(false);
   const [lawyerEngine, setLawyerEngine] = useState<"gemini" | "local">("gemini");
@@ -17138,7 +16956,6 @@ export default function App() {
               roleLabel={roleLabel}
               daysRemaining={getDaysRemaining}
               onOpenContract={handleOpenWorkspace}
-              onRenew={handleOpenRenewModal}
               onOpenAudits={() => setActiveTab("audits")}
             />
           );
@@ -19850,7 +19667,6 @@ export default function App() {
                                               <summary className="p-1.5 text-rs-400 hover:text-[#635BFF] cursor-pointer list-none [&::-webkit-details-marker]:hidden"><MoreHorizontal className="w-4 h-4" /></summary>
                                               <div className="absolute right-0 top-full mt-1 z-20 w-36 bg-white dark:bg-rs-900 border border-rs-200 dark:border-rs-800 rounded-xl p-1 text-left" style={{ boxShadow: "var(--shadow-soft)" }}>
                                                 <button onClick={() => handleOpenWorkspace(c)} className="w-full text-left px-3 py-2 rounded-lg text-[11px] font-semibold text-rs-600 dark:text-rs-300 hover:bg-rs-50 dark:hover:bg-rs-800 cursor-pointer">Tinjau</button>
-                                                {isContractRenewable(c) && <button onClick={() => handleOpenRenewModal(c)} className="w-full text-left px-3 py-2 rounded-lg text-[11px] font-semibold text-rs-600 dark:text-rs-300 hover:bg-rs-50 dark:hover:bg-rs-800 cursor-pointer">Perpanjang</button>}
                                                 {canDelete && <button onClick={() => handleDeleteContract(c.id)} className="w-full text-left px-3 py-2 rounded-lg text-[11px] font-semibold text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer">Hapus</button>}
                                               </div>
                                             </details>
@@ -19951,9 +19767,6 @@ export default function App() {
                                         <td className="py-3 px-2 text-right font-bold text-rs-900 dark:text-white whitespace-nowrap">{rupiahShort(c.contractValue)}</td>
                                         <td className="py-3 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                                           <div className="flex items-center justify-center gap-1">
-                                            {isContractRenewable(c) && (
-                                              <button onClick={() => handleOpenRenewModal(c)} title="Muncul setelah matriks approval selesai penuh" className={actBtn}><RefreshCw className="w-3 h-3" /> Perpanjang</button>
-                                            )}
                                             <button onClick={() => handleOpenWorkspace(c)} className={actBtn}>Tinjau</button>
                                             {kind === "PDF" && c.masterPdfUrl && (
                                               <a href={`/api/contracts/${c.id}/view-pdf`} target="_blank" rel="noreferrer" className={actBtn}><FileText className="w-3 h-3" /> PDF</a>
@@ -21473,16 +21286,6 @@ export default function App() {
                       {isDraftDirty && <span className="text-[9px] font-normal opacity-80">(ada perubahan belum disimpan)</span>}
                     </button>
                   )}
-                  {toolbarCatEff === "doc" && canEditContracts && isContractRenewable(selectedContract) && (
-                    <button
-                      onClick={() => handleOpenRenewModal(selectedContract)}
-                      title="Muncul setelah matriks approval selesai penuh — membuat kontrak PENERUS baru, dokumen ini tetap tersimpan sbg riwayat."
-                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1 shadow-md"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      Perpanjang / Extend
-                    </button>
-                  )}
                   {toolbarCatEff === "doc" && canEditContracts && isContractAmendable(selectedContract) && (
                     <button
                       onClick={() => handleOpenAddendumModal(selectedContract)}
@@ -21501,6 +21304,17 @@ export default function App() {
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       Asisten Hukum
+                    </button>
+                  )}
+                  {toolbarCatEff === "doc" && (
+                    <button
+                      onClick={() => setTracklogOpen(true)}
+                      data-testid="open-tracklog"
+                      title="Tracklog: riwayat semua perubahan (siapa, kapan, sebelum/sesudah, versi, lokasi) — tidak hilang walau markup diterima atau dokumen diterjemahkan."
+                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs font-semibold rounded-xl border border-slate-800 transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      Tracklog
                     </button>
                   )}
                   {toolbarCatEff === "doc" && canEditContracts && !selectedContract.amendsContractId && !selectedContract.terminatesContractId && (isContractAmendable(selectedContract) || selectedContract.status === "TidakAktif") && (
@@ -21585,11 +21399,9 @@ export default function App() {
                     </section>
                   )}
                 </div>
-                {/* Penjelas beda Perpanjangan vs Addendum di titik pilih — muncul
-                    hanya saat salah satu tombolnya tersedia (pasca full-approve). */}
-                {(isContractRenewable(selectedContract) || isContractAmendable(selectedContract)) && (
+                {/* Penjelas Addendum di titik pilih — muncul hanya saat tombolnya tersedia (pasca full-approve). */}
+                {isContractAmendable(selectedContract) && (
                   <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-slate-500">
-                    <span className="flex items-center gap-1.5"><RefreshCw className="w-3 h-3 text-indigo-400 shrink-0" /><b className="text-slate-400">Perpanjang</b> = kontrak <b>pengganti baru</b> (masa berlaku lanjut); dokumen ini jadi riwayat.</span>
                     <span className="flex items-center gap-1.5"><FileDigit className="w-3 h-3 text-violet-400 shrink-0" /><b className="text-slate-400">Addendum</b> = dokumen <b>tambahan</b> untuk pasal yang berubah; kontrak ini <b>tetap berlaku</b>.</span>
                   </div>
                 )}
@@ -21769,8 +21581,8 @@ export default function App() {
                             Dokumen ini memakai template{" "}
                             <b>{selectedContract.templateSnapshot?.templateName}</b> <b>versi {templateDrift.dipakai}</b>;
                             templatenya kini sudah di versi {templateDrift.terkini}. Isi dokumen sengaja tidak ikut
-                            berubah agar redaksi yang sudah disepakati tetap utuh — gunakan "Perpanjang / Extend"
-                            bila ingin dokumen baru dengan redaksi terkini.
+                            berubah agar redaksi yang sudah disepakati tetap utuh — buat dokumen baru atau Addendum
+                            bila ingin redaksi terkini.
                           </div>
                         </div>
                       )}
@@ -21798,7 +21610,7 @@ export default function App() {
                             )}
                             {isContractEditable(selectedContract)
                               ? " Tambahkan pasal lewat \"Editor Pasal Kontrak Ini\" di bawah preview."
-                              : ` Status ${contractStatusLabel(selectedContract.status)} mengunci isi pasal — gunakan "Perpanjang / Extend" atau "Buat Addendum" untuk memperbaikinya.`}
+                              : ` Status ${contractStatusLabel(selectedContract.status)} mengunci isi pasal — gunakan "Buat Addendum" untuk memperbaikinya.`}
                           </div>
                         </div>
                       )}
@@ -22494,7 +22306,7 @@ export default function App() {
                             );
                           }
                           return (
-                          <div key={clause.id || index} data-clause-index={index} className="relative space-y-1 group/clause">
+                          <div key={clause.id || index} data-clause-index={index} data-clause-id={clause.id} className="relative space-y-1 group/clause">
                             {/* Tombol-tombol layar diletakkan ABSOLUTE (tidak makan
                                 tempat) supaya tinggi pasal di layar = di PDF. */}
                             <div className="relative min-h-[1.375rem]">
@@ -23288,6 +23100,14 @@ export default function App() {
                                   <div>
                                     <span className="text-slate-200 font-semibold">{s.approverName}</span>
                                     <span className="text-slate-500 uppercase text-[9px] ml-1">{s.approverRole}</span>
+                                    {s.carriedOver && (
+                                      <span data-testid="approval-carried-over" title={s.carriedOver.reason} className="ml-1 text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/25">
+                                        tetap berlaku dari ronde {s.carriedOver.fromRound}
+                                      </span>
+                                    )}
+                                    {s.scope && s.scope.length > 0 && (
+                                      <span className="ml-1 text-[9px] text-slate-500" title={s.scope.map((k) => k.replace(/^[hc]:/, "")).join(", ")}>· cakupan {s.scope.length} bagian</span>
+                                    )}
                                     {s.comment && <p className="text-slate-500 italic mt-0.5">"{s.comment}"</p>}
                                   </div>
                                   <span className={`shrink-0 text-[9px] px-1.5 py-0.5 rounded font-bold uppercase ${
@@ -23331,13 +23151,18 @@ export default function App() {
                                   </button>
                                   <button
                                     onClick={() => handleApprovalDecision("approved")}
-                                    disabled={isDecidingApproval || openInternalMarkupCount > 0}
-                    title={openInternalMarkupCount > 0 ? "Ada masukan baru (komentar/usulan revisi) — pilih Minta Revisi" : undefined}
+                                    disabled={isDecidingApproval || approveBlocked}
+                    title={approveBlocked ? `${approveBlockedHint} Pilih Minta Revisi, atau kembalikan isinya persis seperti semula.` : undefined}
                                     className="py-1.5 bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 text-[10px] font-bold rounded-lg border border-emerald-600/30 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                   >
                                     Setujui
                                   </button>
                                 </div>
+                                {approveBlocked && (
+                                  <p data-testid="approve-gate-hint" className="text-[10px] text-amber-500 leading-relaxed">
+                                    {approveBlockedHint} Tombol Setujui aktif kembali bila isi dikembalikan persis seperti saat sesi dimulai; bila memang perlu diubah, pilih <b>Minta Revisi</b>.
+                                  </p>
+                                )}
                               </div>
                             )}
                             {selectedContract.approvalHistory && selectedContract.approvalHistory.length > 0 && (
@@ -23488,11 +23313,22 @@ export default function App() {
                       {selectedContract.status === "ApprovedInternal" && (
                         <div className="space-y-2">
                           <div className="p-2.5 bg-indigo-500/10 border border-indigo-500/20 rounded-lg text-[11px] text-indigo-600">
-                            {canHoldDocument
+                            {selectedContract.terminatesContractId
+                              ? <>Surat pemutusan sudah disetujui internal. Surat ini <b>tidak</b> direview/disetujui pihak kedua — pihak kedua hanya diberi tahu dan dapat melihat suratnya setelah diterbitkan.</>
+                              : canHoldDocument
                               ? <>Disetujui internal. Langkah berikutnya: buka dokumen ke <b>pihak eksternal</b> untuk direview{(selectedContract.externalRoundCount || 0) > 0 ? ` — link yang sama dengan ronde sebelumnya akan aktif lagi (ronde ${(selectedContract.externalRoundCount || 0) + 1})` : ""}.</>
                               : <>Review internal sudah disetujui. Langkah berikutnya (kirim ke pihak kedua atau lanjut Proses TTD) dilakukan oleh <b>Legal</b> yang memegang dokumen ini.</>}
                           </div>
-                          {canHoldDocument && (
+                          {canHoldDocument && selectedContract.terminatesContractId && (
+                            <button
+                              onClick={handleLetterToSigning}
+                              data-testid="letter-to-signing"
+                              className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Send className="w-4 h-4" /> Lanjutkan ke Proses TTD
+                            </button>
+                          )}
+                          {canHoldDocument && !selectedContract.terminatesContractId && (
                             <>
                               <button
                                 onClick={handleShareExternalReview}
@@ -23654,7 +23490,7 @@ export default function App() {
                       {selectedContract.status === "TidakAktif" && !selectedContract.terminatesContractId && (
                         <div className="space-y-2">
                           <div className="px-4 py-2.5 bg-peach/60 rounded-full text-[11px] text-slate-200">
-                            Kontrak sudah melewati masa berlaku ({new Date(selectedContract.endDate).toLocaleDateString("id-ID")}) dan otomatis ditandai Tidak Aktif — tidak lagi dipantau reminder. Gunakan "Perpanjang / Extend" untuk melanjutkan, atau tutup lewat salah satu tombol di bawah.
+                            Kontrak sudah melewati masa berlaku ({new Date(selectedContract.endDate).toLocaleDateString("id-ID")}) dan otomatis ditandai Tidak Aktif — tidak lagi dipantau reminder. Untuk melanjutkan kerja sama, buat dokumen baru atau Addendum; atau tutup lewat salah satu tombol di bawah.
                           </div>
                           <div className="grid grid-cols-2 gap-2">
                             <button
@@ -23676,7 +23512,7 @@ export default function App() {
                       {(selectedContract.status === "Archived" || selectedContract.status === "Terminated") && (
                         <div className="space-y-1">
                           <p className="text-[11px] text-slate-500 leading-relaxed">
-                            Kontrak {selectedContract.status === "Archived" ? "ditandai Tidak Berlaku" : "diakhiri"} — tidak lagi dipantau reminder. Gunakan "Perpanjang / Extend" untuk membuat draft kontrak lanjutan.
+                            Kontrak {selectedContract.status === "Archived" ? "ditandai Tidak Berlaku" : "diakhiri"} — tidak lagi dipantau reminder. Untuk kerja sama lanjutan, buat dokumen kontrak baru.
                           </p>
                           {selectedContract.status === "Terminated" && selectedContract.terminationLetter && (
                             <div className="px-3 py-2 rounded-xl bg-rose-500/10 text-[11px] text-rose-300">
@@ -25819,22 +25655,6 @@ export default function App() {
                       </select>
                     </div>
 
-                    <div className="flex items-center gap-4 py-2 md:col-span-2">
-                      <label className="flex items-center gap-3 text-sm font-semibold text-slate-300 cursor-pointer p-3 bg-slate-900 rounded-xl border border-slate-800 w-full hover:border-indigo-500/50 transition">
-                        <input
-                          type="checkbox"
-                          checked={newContractForm.isAutoRenew}
-                          onChange={(e) =>
-                            setNewContractForm({
-                              ...newContractForm,
-                              isAutoRenew: e.target.checked,
-                            })
-                          }
-                          className="w-5 h-5 rounded border-slate-800 bg-slate-950 text-indigo-600 focus:ring-indigo-500"
-                        />
-                        Aktifkan Perpanjangan Otomatis (Smart Auto-Renew)
-                      </label>
-                    </div>
 
                     {/* Toggle Pengaturan Lanjutan — menyembunyikan rangkap, meterai, &
                         bagi hasil (di bawah) supaya jalur umum tetap ringkas. Dulu tombol
@@ -26552,6 +26372,14 @@ export default function App() {
                     );
                   })}
                 </div>
+              )}
+              {selectedContract && approverPickerIds.length > 0 && (
+                <ReviewScopePicker
+                  contractId={selectedContract.id}
+                  approvers={approverPickerIds.map((id) => ({ id, name: mentionableUsers.find((x) => x.id === id)?.name || id }))}
+                  scopes={approverScopes}
+                  onChange={setApproverScopes}
+                />
               )}
               <div className="max-h-56 overflow-y-auto bg-slate-900 border border-slate-800 rounded-lg p-1.5 space-y-0.5">
                 {mentionableUsers.filter((mu) => mu.id !== currentUser?.id && canBeApprover(mu.role)).length === 0 && (
@@ -27879,236 +27707,6 @@ export default function App() {
         </div>
       )}
 
-      {renewSource && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn">
-          <div className="bg-slate-950 border border-slate-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="p-5 border-b border-slate-800 bg-slate-900/50 flex justify-between items-start">
-              <div>
-                <h3 className="font-bold text-slate-100 text-sm flex items-center gap-2">
-                  <RefreshCw className="text-indigo-400 w-4 h-4" />
-                  Perpanjang Kontrak
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Kontrak baru akan dibuat terpisah dengan dokumen barunya sendiri — dokumen kontrak sebelumnya tidak akan diubah.
-                </p>
-              </div>
-              <button
-                onClick={() => setRenewSource(null)}
-                className="text-slate-400 hover:text-slate-100 font-bold cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {/* Preview of the expiring contract */}
-              <div className="p-4 bg-slate-900 rounded-xl border border-slate-800 space-y-1.5">
-                <span className="text-[10px] bg-amber-500/20 text-amber-400 px-2 py-0.5 rounded font-bold uppercase">
-                  Kontrak Akan Berakhir
-                </span>
-                <p className="font-bold text-slate-200 text-sm">{renewSource.title}</p>
-                <p className="font-mono text-[11px] text-slate-400">
-                  {renewSource.contractNumber} · {renewSource.category} · {renewSource.party2Name}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  Berlaku: {renewSource.startDate} s/d {renewSource.endDate} · {renewSource.clauses.length} pasal
-                </p>
-              </div>
-
-              {/* Editable fields for the new contract */}
-              <div className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
-                    Judul Kontrak Baru
-                  </label>
-                  <input
-                    type="text"
-                    value={renewForm.title}
-                    onChange={(e) => setRenewForm({ ...renewForm, title: e.target.value })}
-                    className="w-full px-4 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                    Nomor Dokumen Baru
-                    <HelpCircle className="w-3 h-3 text-slate-500 font-normal" title="Nomor kontrak PENERUS, sudah dialokasikan — terkunci, tidak bisa diedit manual." />
-                  </label>
-                  <div className="w-full px-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm font-mono flex items-center gap-2">
-                    {renewForm.documentNumber ? (
-                      <span className="text-slate-100">{renewForm.documentNumber}</span>
-                    ) : (
-                      <span className="text-slate-500 italic font-sans text-xs">Menghitung nomor…</span>
-                    )}
-                    <Lock className="w-3.5 h-3.5 text-slate-600 ml-auto shrink-0" />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-slate-300">
-                      Tanggal Mulai Baru
-                    </label>
-                    <input
-                      type="date"
-                      value={renewForm.startDate}
-                      onChange={(e) => setRenewForm({ ...renewForm, startDate: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-slate-300">
-                      Tanggal Selesai Baru
-                    </label>
-                    <input
-                      type="date"
-                      min={renewForm.startDate || undefined}
-                      value={renewForm.endDate}
-                      onChange={(e) => setRenewForm({ ...renewForm, endDate: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-                    />
-                    {renewForm.startDate && renewForm.endDate && !isEndDateAfterStart(renewForm.startDate, renewForm.endDate) && (
-                      <p className="text-[11px] text-rose-400">Tanggal selesai harus setelah tanggal mulai.</p>
-                    )}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
-                    Nilai Kontrak Baru (Opsional)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={formatCurrencyDisplay(renewForm.contractValue)}
-                    onChange={(e) => setRenewForm({ ...renewForm, contractValue: parseCurrencyInput(e.target.value) })}
-                    placeholder="Contoh: 15.000.000"
-                    className="w-full px-4 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-300">
-                    Dokumen Kontrak Baru (Opsional)
-                    <span className="ml-1 font-normal text-slate-500">· PDF/JPG/PNG, maks {MAX_UPLOAD_MB} MB</span>
-                  </label>
-                  <input
-                    type="file"
-                    accept=".pdf,.jpg,.jpeg,.png"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0] || null;
-                      const err = validateUploadFile(f);
-                      if (err) { showToast(err, "warning"); e.target.value = ""; setRenewForm({ ...renewForm, newDocFile: null }); return; }
-                      setRenewForm({ ...renewForm, newDocFile: f });
-                    }}
-                    className="w-full text-sm text-slate-300 file:mr-4 file:py-2.5 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 bg-slate-900 border border-slate-800 rounded-xl cursor-pointer"
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    Jika belum ada dokumen final, bisa dilewati dan diunggah nanti dari halaman kontrak baru.
-                  </p>
-                </div>
-              </div>
-
-              {/* Bandingkan dengan dokumen lain (opsional) — adu kontrak lama
-                  yang akan berakhir vs dokumen lain dari arsip (mis. draf
-                  perpanjangan dari pihak kedua) sebelum membuat perpanjangan. */}
-              <div className="border border-slate-800 rounded-xl overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setRenewCompareOpen((o) => !o)}
-                  className="w-full flex items-center justify-between px-4 py-3 bg-slate-900/60 hover:bg-slate-900 cursor-pointer text-left transition"
-                >
-                  <span className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                    <ArrowLeftRight className="w-4 h-4 text-indigo-400" />
-                    Bandingkan dengan dokumen lain (opsional)
-                  </span>
-                  <span className="text-slate-500 text-[10px]">{renewCompareOpen ? "Tutup ▲" : "Buka ▼"}</span>
-                </button>
-                {renewCompareOpen && (
-                  <div className="p-4 space-y-3 border-t border-slate-800">
-                    <p className="text-[11px] text-slate-500 leading-relaxed">
-                      Sisi A sudah diisi <b className="text-slate-300">kontrak lama yang akan berakhir</b>. Pilih dokumen pembanding di sisi B dari arsip (mis. draf perpanjangan dari pihak kedua, atau PDF eksternal yang sudah di-OCR), lalu bandingkan pasalnya.
-                    </p>
-                    {/* Sisi A — kontrak lama (bisa diganti dari arsip) */}
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold uppercase text-slate-500">Dokumen A · {compareDocLabelA || "—"}</label>
-                      <select value="" onChange={(e) => pickCompareDoc("A", e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-400 text-[11px] focus:outline-none focus:border-indigo-500 cursor-pointer">
-                        <option value="">📂 Ganti sisi A dari arsip…</option>
-                        {contracts.map((c) => (<option key={c.id} value={c.id}>{c.contractNumber} — {c.title}{c.ocrText ? " · OCR ✓" : c.masterPdfUrl ? " · perlu OCR" : ""}</option>))}
-                      </select>
-                      <textarea value={compareDocA} onChange={(e) => setCompareDocA(e.target.value)} rows={3} placeholder="Isi Dokumen A…" className="w-full bg-slate-950 border border-slate-800 p-3 rounded-lg text-slate-200 text-[11px] focus:outline-none resize-y" />
-                    </div>
-                    {/* Sisi B — dokumen pembanding dari arsip */}
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold uppercase text-slate-500">Dokumen B (pembanding) · {compareDocLabelB || "belum dipilih"}</label>
-                      <select value="" onChange={(e) => pickCompareDoc("B", e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-400 text-[11px] focus:outline-none focus:border-indigo-500 cursor-pointer">
-                        <option value="">📂 Ambil pembanding dari arsip…</option>
-                        {contracts.map((c) => (<option key={c.id} value={c.id}>{c.contractNumber} — {c.title}{c.ocrText ? " · OCR ✓" : c.masterPdfUrl ? " · perlu OCR" : ""}</option>))}
-                      </select>
-                      <textarea value={compareDocB} onChange={(e) => setCompareDocB(e.target.value)} rows={3} placeholder="Pilih dari arsip di atas, atau tempel manual…" className="w-full bg-slate-950 border border-slate-800 p-3 rounded-lg text-slate-200 text-[11px] focus:outline-none resize-y" />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCompareDocumentsAi}
-                      disabled={isComparingDocs || !compareDocA.trim() || !compareDocB.trim()}
-                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      {isComparingDocs ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4 text-amber-300" />}
-                      Bandingkan dengan AI
-                    </button>
-                    {compareDocResult && (
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-bold uppercase text-slate-400">Hasil Perbandingan</span>
-                          <span className={`px-2 py-0.5 rounded-full font-bold text-[9px] uppercase ${compareDocResult.riskDelta === "Higher" ? "bg-rose-500/15 text-rose-400" : compareDocResult.riskDelta === "Lower" ? "bg-emerald-500/15 text-emerald-400" : "bg-slate-800 text-slate-400"}`}>
-                            Risiko {compareDocResult.riskDelta === "Higher" ? "Naik" : compareDocResult.riskDelta === "Lower" ? "Turun" : "Serupa"}
-                          </span>
-                        </div>
-                        {compareDocResult.overallAssessment && <p className="text-[11px] text-slate-300 leading-relaxed">{compareDocResult.overallAssessment}</p>}
-                        {compareDocResult.differences?.length > 0 && (
-                          <div className="space-y-1.5 pt-1">
-                            {compareDocResult.differences.map((d: any, i: number) => (
-                              <div key={i} className="text-[11px] border-l-2 border-indigo-500/40 pl-2">
-                                <span className="font-semibold text-indigo-300">{d.topic}</span>
-                                {d.favors && <span className="text-slate-500"> · menguntungkan {d.favors}</span>}
-                                {d.riskNote && <p className="text-amber-400/90 italic">⚠ {d.riskNote}</p>}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="p-5 border-t border-slate-800 bg-slate-900/50 flex justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setRenewSource(null)}
-                className="px-4 py-2 bg-slate-850 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-semibold rounded-xl transition cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleSubmitRenew}
-                disabled={isRenewSubmitting}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl transition shadow-lg flex items-center gap-1.5 cursor-pointer"
-              >
-                {isRenewSubmitting ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Check className="w-4 h-4" />
-                )}
-                Buat Kontrak Perpanjangan
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Modal Buat Addendum — dokumen satelit yang mengamandemen kontrak
           induk (induk tetap berlaku). Pasal yang berubah diisi setelah
           dibuat, lewat editor pasal Draft yang sudah ada di detail kontrak. */}
@@ -28408,6 +28006,9 @@ export default function App() {
 
       {/* MODE TINJAU GAYA MICROSOFT WORD — dokumen di kiri, kartu komentar
           melayang di margin kanan sejajar kalimatnya, tersambung garis. */}
+      {selectedContract && (
+        <TracklogPanel contractId={selectedContract.id} open={tracklogOpen} onClose={() => setTracklogOpen(false)} />
+      )}
       {reviewModeOpen && selectedContract && canReviewDoc && (() => {
         // Pseudo-klausul "Narasi Pembuka" — narasi + identifikasi Pihak
         // Pertama/Kedua yang tampil SEBELUM pasal-pasal, kini juga bisa
@@ -28654,8 +28255,8 @@ export default function App() {
                   >Minta Revisi</button>
                   <button
                     onClick={() => handleApprovalDecision("approved")}
-                    disabled={isDecidingApproval || openInternalMarkupCount > 0}
-                    title={openInternalMarkupCount > 0 ? "Ada masukan baru (komentar/usulan revisi) — pilih Minta Revisi" : undefined}
+                    disabled={isDecidingApproval || approveBlocked}
+                    title={approveBlocked ? `${approveBlockedHint} Pilih Minta Revisi, atau kembalikan isinya persis seperti semula.` : undefined}
                     className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 cursor-pointer whitespace-nowrap disabled:opacity-50"
                   >✓ Setujui</button>
                 </div>
@@ -28672,11 +28273,15 @@ export default function App() {
                   className="text-[10px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-800 text-slate-300 hover:text-slate-100 whitespace-nowrap"
                 >👁 Lihat sebagai pihak eksternal</a>
               )}
+              <button
+                onClick={() => setTracklogOpen(true)}
+                className="text-[10px] font-semibold px-2.5 py-1.5 rounded-lg border border-slate-800 text-slate-300 hover:text-slate-100 whitespace-nowrap cursor-pointer flex items-center gap-1"
+              ><History className="w-3 h-3" /> Tracklog</button>
               <label className="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer select-none whitespace-nowrap">
                 <input type="checkbox" checked={marginShowResolved} onChange={(e) => setMarginShowResolved(e.target.checked)} className="w-3.5 h-3.5 rounded bg-slate-900 border-slate-700 text-indigo-600" />
                 Tampilkan yang selesai
               </label>
-              {canHoldDocument && (() => {
+              {canHoldDocument && !selectedContract.terminatesContractId && (() => {
                 // Alur baru: link eksternal baru boleh dibagikan setelah acc
                 // internal (Disetujui Internal / sedang Review Eksternal).
                 const canShareExt = selectedContract.status === "ApprovedInternal" || selectedContract.status === "ReviewEksternal";
@@ -29881,11 +29486,9 @@ export default function App() {
 
       {/* COMPARE CONTRACTS MODAL */}
       {matrixOpen && isComparing && compareTarget && selectedContract && (
-        <MatrixCompareModal
-          oldLabel={`${compareTarget.contractNumber} — ${compareTarget.title}`}
-          newLabel={`${selectedContract.contractNumber} — ${selectedContract.title}`}
-          oldClauses={compareTarget.clauses.map((c) => ({ title: c.title, text: renderClauseString(c.content, compareTarget.variables) }))}
-          newClauses={selectedContract.clauses.map((c) => ({ title: c.title, text: renderClauseString(c.content, selectedContract.variables) }))}
+        <NarrativeCompareModal
+          oldSide={{ contractId: compareTarget.id, label: `${compareTarget.contractNumber} — ${compareTarget.title}` }}
+          newSide={{ contractId: selectedContract.id, label: `${selectedContract.contractNumber} — ${selectedContract.title}` }}
           onClose={() => setMatrixOpen(false)}
         />
       )}

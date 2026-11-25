@@ -2,7 +2,7 @@
 // Kartu yang isinya melebihi tinggi kartu discroll di dalam kartu dengan efek blur di tepi bawah/atas.
 // Isi (sesuai urutan): 1 Kontrak Aktif · 2 Draft Kontrak · 3 Segera Berakhir · 4 Portofolio Value (GA)
 // · 5 Perlu Persetujuan Saya · 6 Produktivitas Pengguna & Log Audit · 7 Sharing Fee Kontrak Aktif
-// · 8 Peringatan Kadaluwarsa Kontrak & Mesin Perpanjangan.
+// · 8 Peringatan Kadaluwarsa Kontrak.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileCheck2, FilePen, AlertTriangle, TrendingUp, Stamp, History, RefreshCw, CheckCircle2, AlertCircle, FilePlus, CreditCard,
@@ -149,7 +149,6 @@ export interface DashboardViewProps {
   roleLabel: (r: string) => string;
   daysRemaining: (d: string) => number;
   onOpenContract: (c: Contract) => void;
-  onRenew: (c: Contract) => void;
   onOpenAudits: () => void;
 }
 
@@ -173,20 +172,17 @@ export default function DashboardView(p: DashboardViewProps) {
   const maxBar = Math.max(1, ...bars.map((b) => b.value));
   const pctShare = p.activeContracts.length ? Math.round((p.sharingStats.pctContracts / p.activeContracts.length) * 100) : 0;
 
-  // ----- 8. Kadaluwarsa & mesin perpanjangan -----
+  // ----- 8. Kontrak mendekati kedaluwarsa (fitur perpanjangan dihapus) -----
   const expiryRows = useMemo(() => {
     return [...p.expiring]
       .map((c) => {
-        const hasRenewalDraft = p.contracts.some((x) => (x as any).renewedFromId === c.id);
-        const state: "draft" | "auto" | "action" = hasRenewalDraft ? "draft" : (c as any).isAutoRenew ? "auto" : "action";
+        const state = "action" as const;
         return { c, days: p.daysRemaining(c.endDate), state };
       })
       .sort((a, b) => a.days - b.days);
   }, [p.expiring, p.contracts]);
   const segs = [
     { key: "action", label: "Perlu tindakan", color: "#EF4444", n: expiryRows.filter((r) => r.state === "action").length },
-    { key: "draft", label: "Draf perpanjangan dibuat", color: ACCENT, n: expiryRows.filter((r) => r.state === "draft").length },
-    { key: "auto", label: "Perpanjangan otomatis", color: "#F59E0B", n: expiryRows.filter((r) => r.state === "auto").length },
   ];
   const totalExp = expiryRows.length;
   const R = 40, CIRC = 2 * Math.PI * R;
@@ -269,11 +265,11 @@ export default function DashboardView(p: DashboardViewProps) {
           </div>
         </section>
 
-        {/* 8. Kadaluwarsa & mesin perpanjangan */}
+        {/* 8. Kadaluwarsa */}
         <section className={`lg:col-span-5 ${CARD} p-5 flex flex-col justify-between min-w-0`}>
           <div>
             <div className="flex items-center justify-between mb-2">
-              <h3 className="text-xs font-bold text-rs-900 dark:text-white">Peringatan Kadaluwarsa & Mesin Perpanjangan</h3>
+              <h3 className="text-xs font-bold text-rs-900 dark:text-white">Peringatan Kadaluwarsa Kontrak</h3>
               <span className={`${PILL} whitespace-nowrap tabular-nums`}>{totalExp} kontrak</span>
             </div>
             <div className="relative h-48 w-full flex items-center justify-center my-2">
@@ -302,19 +298,16 @@ export default function DashboardView(p: DashboardViewProps) {
             </div>
             {expiryRows.length > 0 && (
               <div className="mt-4 border-t border-rs-100 dark:border-rs-800 max-h-56 overflow-y-auto">
-                {expiryRows.map(({ c, days, state }) => (
+                {expiryRows.map(({ c, days }) => (
                   <div key={c.id} className="flex items-center gap-2.5 py-2.5 border-b border-rs-50 dark:border-rs-800/60 last:border-0">
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold text-rs-900 dark:text-white truncate">{c.title}</p>
                       <p className="text-[11px] text-rs-400 truncate">
                         <span className={days <= 7 ? "text-rose-500 font-semibold" : "text-amber-500 font-semibold"}>{days} hari lagi</span>
-                        {" · "}{state === "draft" ? "draf perpanjangan ada" : state === "auto" ? "perpanjangan otomatis" : "perlu tindakan"}
+                        {" · "}perlu tindakan
                       </p>
                     </div>
                     <button onClick={() => p.onOpenContract(c)} className="bg-rs-100 dark:bg-rs-800 text-rs-600 dark:text-rs-300 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer shrink-0">Tinjau</button>
-                    <button onClick={() => p.onRenew(c)} className="bg-[#635BFF] hover:bg-ri-700 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer shrink-0 flex items-center gap-1">
-                      <RefreshCw className="w-3 h-3" /> {state === "draft" ? "Buka" : "Perpanjang"}
-                    </button>
                   </div>
                 ))}
               </div>
@@ -380,7 +373,7 @@ export default function DashboardView(p: DashboardViewProps) {
                         <td className={`py-3 px-2 text-center font-medium ${late ? "text-rose-500" : "text-rs-500"}`}>{d === 0 ? "hari ini" : `${d} hari`}</td>
                         <td className="py-3 px-2 text-center">
                           <button onClick={() => p.onOpenContract(c)} className={isMine ? "bg-[#635BFF] hover:bg-ri-700 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer" : "bg-rs-100 dark:bg-rs-800 text-rs-600 dark:text-rs-300 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer"}>
-                            {isMine ? "Putuskan" : "Lihat"}
+                            {isMine ? "Review" : "Lihat"}
                           </button>
                         </td>
                       </tr>

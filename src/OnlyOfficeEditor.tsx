@@ -41,11 +41,17 @@ interface Props {
   height?: string;
   /** Dipanggil (sekali per perubahan) setelah editor melaporkan dokumen sudah tersimpan. */
   onSaved?: () => void;
+  /** true = editor punya perubahan yang BELUM tersimpan ke server; false = sudah tersimpan. */
+  onDirtyChange?: (dirty: boolean) => void;
+  /** Plugin Panel CLM mengubah data pihak di database (tanpa memuat ulang editor). */
+  onPartyUpdated?: () => void;
+  /** Plugin Navigasi Tracklog melaporkan hasil pencarian lokasi (lihat src/tracklog-nav.ts). */
+  onLocate?: (result: { requestId: string; status: "text" | "paragraph" | "not_found"; detail?: string }) => void;
   /** Dipanggil bila editor tidak bisa dimuat — pemanggil beralih ke editor cadangan. */
   onUnavailable?: (reason: string) => void;
 }
 
-export default function OnlyOfficeEditor({ contractId, version, canEdit, configUrl, height, onSaved, onUnavailable }: Props) {
+export default function OnlyOfficeEditor({ contractId, version, canEdit, configUrl, height, onSaved, onDirtyChange, onUnavailable, onPartyUpdated, onLocate }: Props) {
   const holderId = useRef(`oo-${Math.random().toString(36).slice(2, 10)}`).current;
   const editorRef = useRef<any>(null);
   // Tempat editor dibuat manual (di luar kendali React): ONLYOFFICE mengganti elemen ini dengan iframe-nya,
@@ -57,10 +63,28 @@ export default function OnlyOfficeEditor({ contractId, version, canEdit, configU
   const onUnavailableRef = useRef(onUnavailable);
   onSavedRef.current = onSaved;
   onUnavailableRef.current = onUnavailable;
+  const onDirtyRef = useRef(onDirtyChange);
+  onDirtyRef.current = onDirtyChange;
+  const onPartyUpdatedRef = useRef(onPartyUpdated);
+  onPartyUpdatedRef.current = onPartyUpdated;
+  const onLocateRef = useRef(onLocate);
+  onLocateRef.current = onLocate;
   // Plugin "Panel CLM" (di dalam editor) meminta muat ulang setelah mengubah tata letak/bahasa di server.
   const [reloadTick, setReloadTick] = useState(0);
   useEffect(() => {
-    const onMsg = (e: MessageEvent) => { if (e.data && (e.data as any).clm === "reload") setReloadTick((n) => n + 1); };
+    const onMsg = (e: MessageEvent) => {
+      const m = e.data && (e.data as any).clm;
+      if (m === "reload") setReloadTick((n) => n + 1);
+      else if (m === "party-updated") onPartyUpdatedRef.current?.();
+      else if (m === "tracklog-located") {
+        const d = e.data as any;
+        const status = d.status === "text" || d.status === "text_other" ? "text" : d.status === "paragraph" ? "paragraph" : "not_found";
+        const result = { requestId: String(d.requestId || ""), status, detail: d.detail } as const;
+        onLocateRef.current?.(result);
+        // Panel Tracklog (komponen terpisah) menunggu hasil lewat event jendela.
+        window.dispatchEvent(new CustomEvent("clm-tracklog-located", { detail: result }));
+      }
+    };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
   }, []);
@@ -87,8 +111,8 @@ export default function OnlyOfficeEditor({ contractId, version, canEdit, configU
             onAppReady: () => { if (!cancelled) setState("ready"); },
             onDocumentStateChange: (e: { data: boolean }) => {
               // true = ada perubahan belum tersimpan, false = sudah tersimpan di server.
-              if (e.data) { modified = true; return; }
-              if (modified) { modified = false; setTimeout(() => { if (!cancelled) onSavedRef.current?.(); }, 1500); }
+              if (e.data) { if (!modified) onDirtyRef.current?.(true); modified = true; return; }
+              if (modified) { modified = false; onDirtyRef.current?.(false); setTimeout(() => { if (!cancelled) onSavedRef.current?.(); }, 1500); }
             },
             onError: (e: any) => {
               if (cancelled) return;
@@ -114,9 +138,35 @@ export default function OnlyOfficeEditor({ contractId, version, canEdit, configU
     };
   }, [contractId, version, canEdit, configUrl, holderId, reloadTick]);
 
+  // Navigasi Tracklog: host mengirim permintaan ke plugin "Navigasi Tracklog" yang berjalan di dalam iframe editor
+  // (berbeda asal). postMessage ke frame bersarang diizinkan lintas asal, jadi pesan disiarkan ke semua frame.
+  useEffect(() => {
+    const onGoto = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail || detail.contractId !== contractId) return;
+      const root = hostRef.current?.querySelector("iframe")?.contentWindow;
+      if (!root) {
+        const result = { requestId: detail.requestId, status: "not_found" as const, detail: "Editor belum siap." };
+        onLocateRef.current?.(result);
+        window.dispatchEvent(new CustomEvent("clm-tracklog-located", { detail: result }));
+        return;
+      }
+      const msg = { clm: "tracklog-goto", ...detail };
+      const visit = (w: Window, depth: number) => {
+        try { w.postMessage(msg, "*"); } catch { /* abaikan */ }
+        if (depth > 3) return;
+        let n = 0; try { n = w.frames.length; } catch { n = 0; }
+        for (let i = 0; i < n; i++) { try { visit(w.frames[i] as Window, depth + 1); } catch { /* abaikan */ } }
+      };
+      visit(root, 0);
+    };
+    window.addEventListener("clm-tracklog-goto", onGoto as EventListener);
+    return () => window.removeEventListener("clm-tracklog-goto", onGoto as EventListener);
+  }, [contractId]);
+
   return (
     <div className="relative bg-white" style={{ height: height || "88vh", minHeight: 560 }} data-testid="onlyoffice-editor">
-      <div ref={hostRef} style={{ width: "100%", height: "100%" }} />
+      <div ref={hostRef} data-oo-editor={contractId} style={{ width: "100%", height: "100%" }} />
       {state === "loading" && (
         <div className="absolute inset-0 z-10 flex items-center justify-center text-slate-500 text-xs gap-2 bg-white/80 pointer-events-none">
           <Loader2 className="w-4 h-4 animate-spin" /> Memuat editor Word…

@@ -140,6 +140,8 @@ export interface EditorConfigInput {
   panel?: { configUrl: string; guid: string; options: Record<string, unknown> };
   /** Plugin "Asisten Hukum" (asisten AI: klik kanan teks terpilih). */
   lawyer?: { configUrl: string; guid: string; options: Record<string, unknown> };
+  /** Plugin sistem navigasi Tracklog — dipasang juga saat hanya-baca/tinjau (bukan hanya canEdit). */
+  nav?: { configUrl: string; guid: string; options: Record<string, unknown> };
 }
 
 /** Kunci dokumen DS: berubah setiap isi berkas berubah (DS menyimpan cache per key). */
@@ -185,8 +187,9 @@ export function buildEditorConfig(s: OnlyOfficeSettings, i: EditorConfigInput) {
     width: "100%",
     height: "100%",
   };
-  if (i.canEdit && (i.plugin || i.panel || i.lawyer)) {
-    const list = [i.plugin, i.panel, i.lawyer].filter(Boolean) as { configUrl: string; guid: string; options: Record<string, unknown> }[];
+  const editPlugins = i.canEdit ? [i.plugin, i.panel, i.lawyer] : [];
+  if (editPlugins.some(Boolean) || i.nav) {
+    const list = [...editPlugins, i.nav].filter(Boolean) as { configUrl: string; guid: string; options: Record<string, unknown> }[];
     config.editorConfig.plugins = { pluginsData: list.map((x) => x.configUrl), options: Object.fromEntries(list.map((x) => [x.guid, x.options])) };
   }
   config.token = signDsPayload(s, config);

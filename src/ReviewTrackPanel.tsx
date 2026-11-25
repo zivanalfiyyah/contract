@@ -4,6 +4,7 @@
 import React from "react";
 import { Download } from "lucide-react";
 import OnlyOfficeEditor from "./OnlyOfficeEditor";
+import { reportEditorDirty } from "./review-gate";
 
 interface Props {
   contractId: string;
@@ -25,6 +26,9 @@ interface Props {
 }
 
 export default function ReviewTrackPanel({ contractId, mode, token, reviewerName, onUnavailable, onDirtyChange, onSaved, height }: Props) {
+  // Perubahan yang belum tersimpan dilaporkan ke server: selama itu, Disetujui ditolak server (konten belum final).
+  const activityUrl = mode === "external" ? `/api/external-review/${token}/review-session/activity` : `/api/contracts/${contractId}/review-session/activity`;
+  const handleDirty = (dirty: boolean) => { reportEditorDirty(activityUrl, dirty, mode === "external" ? { name: reviewerName } : undefined); onDirtyChange?.(dirty); };
   const configUrl = mode === "external"
     ? `/api/external-review/${token}/review-doc/config?name=${encodeURIComponent(reviewerName || "")}`
     : `/api/contracts/${contractId}/review-doc/config`;
@@ -46,7 +50,7 @@ export default function ReviewTrackPanel({ contractId, mode, token, reviewerName
       <OnlyOfficeEditor
         key={`rv-${contractId}-${mode}-${reviewerName || ""}`}
         contractId={contractId} version="current" canEdit={false} configUrl={configUrl} height={height || "80vh"}
-        onUnavailable={onUnavailable} onDirtyChange={onDirtyChange} onSaved={onSaved}
+        onUnavailable={onUnavailable} onDirtyChange={handleDirty} onSaved={onSaved}
       />
     </div>
   );

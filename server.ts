@@ -11,7 +11,7 @@ import {
   LegalJob, LegalJobStatus, LegalJobPriority, LegalJobDocument, LegalJobNote,
   LegalJobTimelineEntry, LegalFormLink, LEGAL_JOB_WORKFLOW_STATUSES,
   SignatureFormat, SIGNATURE_FORMATS, DigitalSignatureInfo,
-  DigitalSigner,
+  DigitalSigner, ExternalReviewCopy, ReviewBaseline, TracklogEntry,
 } from "./src/types";
 import { isFullAccessRole, isPermAllowed, sanitizeActionPermissions, canViewContract, canReviewContract, canBeApprover, isDivisionRole, DIVISION_ROLES, roleLabelOf } from "./src/roles";
 import { contractStage, jobStage, isInForce, wasEverInForce, unifiedStatusLabel, UnifiedStatus, LEGAL_STAGES } from "./src/workflow";
@@ -32,6 +32,14 @@ import {
 import { clauseToPluginBlocks, extractImageSrcs } from "./clause-html.js";
 import { applyLocks, checkTemplateEdit, buildTemplateDocx, CLAUSE_OVERRIDE_ROLES, type PolicyMap, type LetterheadInput, type SignatureInput, type SignatureOptions, type DigitalSignatureInput, readLayout, patchLayout, type LayoutPatch, listVariables, setVariables, listTranslatable, applyTranslations, setLanguageMode, readLanguage, refreshEnglishVars, refreshRangkapTail, signaturePageText, hasTwoCopies, type DocLanguage, type BilingualLayoutMode, type LangStash, unhideLegacyLanguage } from "./template-docx.js";
 import { readChangeHistory, acceptAllChanges, hasTrackedChanges, originalTextOf } from "./review-changes.js";
+import { buildExternalCopy, mergeExternalMarkup } from "./review-isolation.js";
+import {
+  docxSnapshot, docxSnapshotFromParagraphs, sectionsFromParagraphs, UNPLACED_KEY, templateSections, snapshotOf, sectionHashes, evaluateApprovalGate, planCarryOver,
+  type ContentSnapshot, type PendingSuggestion, type GateResult,
+} from "./content-baseline.js";
+import { extractTrackedChanges, newChanges, changeKey, clauseChanges, resolveLocation, type ExtractedChange } from "./tracklog.js";
+import { docxFinalParagraphs, htmlToText } from "./content-baseline.js";
+import { compareNarratives, unitsFromClauses, unitsFromParagraphs, type NarrativeUnit } from "./src/narrative-compare.js";
 import { convertDocToDocx, convertDocxToPdf, isOfficeConverterAvailable } from "./office-convert.js";
 import { extractPdfLayout, applyPdfEdits } from "./pdf-text-edit.js";
 import { convertPdfToDocx } from "./pdf-to-docx.js";
@@ -211,7 +219,7 @@ app.use("/onlyoffice-plugins", (_req, res, next) => {
   next();
 });
 // index.html plugin: alamat Document Server disisipkan agar skrip editor diambil dari sana (tanpa bergantung internet luar).
-app.get("/onlyoffice-plugins/:name(sisipkan-pasal|panel-clm|asisten-hukum)/index.html", (req, res, next) => {
+app.get("/onlyoffice-plugins/:name(sisipkan-pasal|panel-clm|asisten-hukum|tracklog-nav)/index.html", (req, res, next) => {
   try {
     const html = fs.readFileSync(path.join(ooPluginDir, String(req.params.name), "index.html"), "utf8");
     res.setHeader("Cache-Control", "no-store");
@@ -3531,7 +3539,7 @@ app.post("/api/contracts", requireAuth, requirePerm("contract.edit"), async (req
     // Arsip adalah kontrak yang sudah berjalan — dia lahir Aktif, bukan Draft.
     status: ["Draft", "Aktif", "Archived"].includes(req.body.status) ? req.body.status : "Draft",
     reminderDaysBefore: req.body.reminderDaysBefore || 30,
-    isAutoRenew: !!req.body.isAutoRenew,
+    isAutoRenew: false, // fitur perpanjangan otomatis dihapus
     variables: req.body.variables || {},
     // Upload Dokumen: isi kontrak ADALAH berkasnya — tidak diparsing ke
     // struktur pasal template (itu yang dulu merusak kop/tabel/TTD).
@@ -3680,9 +3688,8 @@ app.post("/api/contracts", requireAuth, requirePerm("contract.edit"), async (req
 // reminders.ts (runReminderCheck) saat endDate terlewati, ATAU manual lewat
 // PUT ini (mis. dinonaktifkan sebelum waktunya karena alasan bisnis) — baris
 // di bawah ini yang mengizinkan jalur manual tsb. Dari TidakAktif, manusia
-// menutupnya lewat Archived/Terminated; "menghidupkan lagi" harus lewat alur
-// Perpanjang/Renew (kontrak baru dengan endDate baru), bukan flip status
-// mentah balik ke Aktif.
+// menutupnya lewat Archived/Terminated; "menghidupkan lagi" = membuat kontrak
+// baru atau Addendum, bukan flip status mentah balik ke Aktif.
 const CONTRACT_PUT_TRANSITIONS: Record<ContractStatus, ContractStatus[]> = {
   Draft: [],
   OnReview: [],
@@ -3767,6 +3774,7 @@ app.put("/api/contracts/:id", requireAuth, requirePerm("contract.edit"), (req: A
     });
   }
 
+  const contractBeforePut: Contract = oldContract;
   db.contracts[idx] = {
     ...oldContract,
     ...(canEditContent ? {
@@ -3778,7 +3786,7 @@ app.put("/api/contracts/:id", requireAuth, requirePerm("contract.edit"), (req: A
       endDate: req.body.endDate || oldContract.endDate,
       contractValue: req.body.contractValue !== undefined ? Number(req.body.contractValue) : oldContract.contractValue,
       reminderDaysBefore: req.body.reminderDaysBefore !== undefined ? Number(req.body.reminderDaysBefore) : oldContract.reminderDaysBefore,
-      isAutoRenew: req.body.isAutoRenew !== undefined ? !!req.body.isAutoRenew : oldContract.isAutoRenew,
+      isAutoRenew: oldContract.isAutoRenew, // fitur perpanjangan dihapus: nilai lama tidak diubah dari klien
       variables: req.body.variables || oldContract.variables,
       clauses: req.body.clauses || oldContract.clauses,
       parties: req.body.parties || oldContract.parties,
@@ -3885,6 +3893,9 @@ app.put("/api/contracts/:id", requireAuth, requirePerm("contract.edit"), (req: A
       ? `Mengubah draf kontrak dan memperbarui ke versi ${newVersionNum}`
       : `Memperbarui status dan/atau lokasi arsip kontrak`,
   });
+  if (canEditContent && Array.isArray(req.body.clauses) && resolveDocumentSource(oldContract) === "template") {
+    recordTracklogFromClauses(db, contractBeforePut, db.contracts[idx], req.user!.name);
+  }
   saveDB(db);
   res.json({ success: true, contract: db.contracts[idx] });
 });
@@ -4262,7 +4273,355 @@ function isDocumentOwnerSide(c: Contract, user: { id: string; role: string }) {
   return owner === user.id;
 }
 
-app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.edit"), (req: AuthedRequest, res) => {
+
+
+// ===========================================================================================================
+// PERBANDINGAN NARASI (src/narrative-compare.ts) — cocokkan berdasarkan ISI narasi, bukan nomor pasal.
+// ===========================================================================================================
+async function narrativeUnitsOf(db: any, contract: Contract): Promise<NarrativeUnit[]> {
+  if (resolveDocumentSource(contract) === "upload") {
+    const base = await reviewBaseBuffer(db, contract);
+    if (base) return unitsFromParagraphs(await docxFinalParagraphs(base.buf));
+    if (contract.ocrText) return unitsFromParagraphs(String(contract.ocrText).split(/\n/));
+    return [];
+  }
+  const vars = (contract.variables || {}) as Record<string, string>;
+  const render = (t: string) => t.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (all, k: string) => (vars[k] ? String(vars[k]) : all));
+  const clauses = (contract.clauses || []).slice().sort((a, b) => a.order - b.order).map((c) => ({ title: c.title, text: render(htmlToText(c.content || "")) }));
+  return unitsFromClauses(clauses, { preamble: preambleComposer ? render(htmlToText(preambleComposer(db, contract))) : undefined });
+}
+
+app.post("/api/compare/narrative", requireAuth, async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  try {
+    const side = async (id: unknown, text: unknown): Promise<{ label: string; units: NarrativeUnit[] } | null> => {
+      if (typeof id === "string" && id) {
+        const c = findOwnedContract(db, req, id);
+        if (!c) return null;
+        return { label: `${c.contractNumber} — ${c.title}`, units: await narrativeUnitsOf(db, c) };
+      }
+      if (typeof text === "string" && text.trim()) return { label: "Teks", units: unitsFromParagraphs(text.slice(0, 400000).split(/\n/)) };
+      return null;
+    };
+    // Berkas .docx pembanding yang diunggah (base64, tidak disimpan): dibaca sebagai teks akhir (markup diterima).
+    const docxSide = async (b64: unknown, name: unknown): Promise<{ label: string; units: NarrativeUnit[] } | null> => {
+      if (typeof b64 !== "string" || !b64) return null;
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length > 6 * 1024 * 1024) throw Object.assign(new Error("Berkas pembanding maksimal 6 MB."), { status: 413 });
+      if (buf.subarray(0, 2).toString("latin1") !== "PK") throw Object.assign(new Error("Berkas pembanding harus .docx."), { status: 400 });
+      return { label: typeof name === "string" && name ? name.slice(0, 120) : "Berkas unggahan", units: unitsFromParagraphs(await docxFinalParagraphs(buf)) };
+    };
+    const left = (await docxSide(req.body?.oldDocx, req.body?.oldDocxName)) || await side(req.body?.oldContractId, req.body?.oldText);
+    const right = (await docxSide(req.body?.newDocx, req.body?.newDocxName)) || await side(req.body?.newContractId, req.body?.newText);
+    if (!left || !right) return res.status(400).json({ error: "Pilih dua dokumen (atau isi dua teks) untuk dibandingkan." });
+    if (left.units.length > 3000 || right.units.length > 3000) return res.status(413).json({ error: "Dokumen terlalu panjang untuk dibandingkan sekaligus." });
+    const result = compareNarratives(left.units, right.units);
+    res.json({ oldLabel: left.label, newLabel: right.label, ...result });
+  } catch (err: any) {
+    if (err?.status) return res.status(err.status).json({ error: err.message });
+    logger.error({ err }, "Perbandingan narasi gagal");
+    res.status(500).json({ error: err?.message || "Gagal membandingkan dokumen." });
+  }
+});
+// ===========================================================================================================
+// TRACKLOG — riwayat perubahan independen dari markup editor (lihat tracklog.ts). Append-only; hanya internal.
+// ===========================================================================================================
+const EXTERNAL_SUFFIX_RE = /\(Pihak Eksternal\)\s*$/;
+function tracklogOf(db: any): TracklogEntry[] { if (!db.tracklogEntries) db.tracklogEntries = []; return db.tracklogEntries as TracklogEntry[]; }
+function pushTracklog(db: any, e: Omit<TracklogEntry, "id">): TracklogEntry {
+  const entry: TracklogEntry = { id: "tl-" + Date.now().toString(36) + "-" + randomBytes(5).toString("hex"), ...e };
+  tracklogOf(db).push(entry);
+  return entry;
+}
+function tracklogFromExtracted(contract: Contract, c: ExtractedChange, opts: { source: TracklogEntry["source"]; side: "internal" | "external"; documentVersion?: number; note?: string }): Omit<TracklogEntry, "id"> {
+  return {
+    tenantId: contract.tenantId, contractId: contract.id, kind: c.kind, before: c.before.slice(0, 4000), after: c.after.slice(0, 4000),
+    author: c.author, authorSide: EXTERNAL_SUFFIX_RE.test(c.author) ? "external" : opts.side, at: new Date().toISOString(), docDate: c.docDate || undefined,
+    documentVersion: opts.documentVersion, markupId: c.markupId || undefined,
+    location: { paragraphIndex: c.paragraphIndex, paragraphText: c.paragraphText, section: c.section || undefined, prefix: c.prefix, suffix: c.suffix },
+    language: contract.sourceLanguage === "en" ? "en" : "id", source: opts.source, note: opts.note,
+  };
+}
+/** Catat perubahan terlacak yang BARU di `next` dibanding `prev` (keduanya berkas Word). */
+async function recordTracklogFromDocx(db: any, contract: Contract, prev: Buffer | null, next: Buffer, opts: { source: TracklogEntry["source"]; side: "internal" | "external"; documentVersion?: number }): Promise<number> {
+  try {
+    const before = prev ? await extractTrackedChanges(prev) : [];
+    const after = await extractTrackedChanges(next);
+    const fresh = newChanges(before, after);
+    for (const c of fresh) pushTracklog(db, tracklogFromExtracted(contract, c, opts));
+    return fresh.length;
+  } catch (err) {
+    logger.warn({ err, contractId: contract.id }, "Tracklog: gagal membaca perubahan dari berkas");
+    return 0;
+  }
+}
+/** Salin markup yang ADA di berkas tetapi belum tercatat di Tracklog (data lama / sebelum diterjemahkan). */
+async function backfillTracklogFromDocx(db: any, contract: Contract, buf: Buffer, documentVersion?: number, note?: string): Promise<number> {
+  try {
+    const known = new Map<string, number>();
+    for (const e of tracklogOf(db)) {
+      if (e.contractId !== contract.id || e.source === "clause-edit" || e.kind === "event") continue;
+      const k = changeKey({ kind: e.kind as ExtractedChange["kind"], author: e.author, before: e.before, after: e.after });
+      known.set(k, (known.get(k) || 0) + 1);
+    }
+    let added = 0;
+    for (const c of await extractTrackedChanges(buf)) {
+      const k = changeKey(c); const n = known.get(k) || 0;
+      if (n > 0) { known.set(k, n - 1); continue; }
+      pushTracklog(db, tracklogFromExtracted(contract, c, { source: "editor", side: "internal", documentVersion, note: note || "Dicatat dari markup yang sudah ada di berkas." }));
+      added++;
+    }
+    return added;
+  } catch (err) {
+    logger.warn({ err, contractId: contract.id }, "Tracklog: backfill gagal");
+    return 0;
+  }
+}
+function tracklogEvent(db: any, contract: Contract, author: string, source: TracklogEntry["source"], note: string, documentVersion?: number) {
+  pushTracklog(db, {
+    tenantId: contract.tenantId, contractId: contract.id, kind: "event", before: "", after: "", author, authorSide: "internal",
+    at: new Date().toISOString(), documentVersion, location: {}, language: contract.sourceLanguage === "en" ? "en" : "id", source, note,
+  });
+}
+const clauseTextsOf = (c: Contract) => (c.clauses || []).slice().sort((a, b) => a.order - b.order)
+  .map((x) => ({ id: x.id, title: x.title, text: htmlToText(x.content || "") }));
+/**
+ * Edit langsung di editor utama (tanpa Track Changes) tidak meninggalkan markup di berkas, jadi dicatat dari selisih
+ * TAMPILAN FINAL sebelum/sesudah per bagian (Pasal). Menerima perubahan terlacak tidak mengubah tampilan final, jadi
+ * tidak tercatat dua kali; menolak perubahan terlacak tercatat sebagai pengembalian teks.
+ */
+async function recordTracklogFromDirectEdit(db: any, contract: Contract, prev: Buffer, next: Buffer, author: string, documentVersion?: number): Promise<number> {
+  const [pp, np] = await Promise.all([docxFinalParagraphs(prev), docxFinalParagraphs(next)]);
+  const units = (paras: string[]) => sectionsFromParagraphs(paras).map((x) => ({ id: x.key, title: x.title, text: x.text }));
+  let count = 0;
+  for (const ch of clauseChanges(units(pp), units(np))) {
+    const probe = (ch.prefix.slice(-20) + ch.after).trim() || ch.paragraphText.slice(0, 40);
+    const pi = np.findIndex((x) => probe && x.includes(probe));
+    pushTracklog(db, {
+      tenantId: contract.tenantId, contractId: contract.id, kind: ch.kind, before: ch.before, after: ch.after, author, authorSide: "internal",
+      at: new Date().toISOString(), documentVersion,
+      location: { section: ch.clauseTitle || undefined, paragraphIndex: pi >= 0 ? pi : undefined, paragraphText: pi >= 0 ? np[pi].slice(0, 2000) : undefined, prefix: ch.prefix, suffix: ch.suffix },
+      language: contract.sourceLanguage === "en" ? "en" : "id", source: "editor", note: "Edit langsung di editor (tanpa Track Changes).",
+    });
+    count++;
+  }
+  return count;
+}
+
+function recordTracklogFromClauses(db: any, before: Contract, after: Contract, author: string) {
+  for (const ch of clauseChanges(clauseTextsOf(before), clauseTextsOf(after))) {
+    pushTracklog(db, {
+      tenantId: after.tenantId, contractId: after.id, kind: ch.kind, before: ch.before, after: ch.after, author, authorSide: "internal",
+      at: new Date().toISOString(), location: { clauseId: ch.clauseId, section: ch.clauseTitle, paragraphText: ch.paragraphText, prefix: ch.prefix, suffix: ch.suffix,
+        paragraphIndex: Math.max(0, (after.clauses || []).slice().sort((a, b) => a.order - b.order).findIndex((x) => x.id === ch.clauseId)) },
+      language: after.sourceLanguage === "en" ? "en" : "id", source: "clause-edit",
+    });
+  }
+}
+
+// GET Tracklog (INTERNAL saja — tidak ada padanan endpoint publik/eksternal). Lokasi dicari ulang di dokumen sekarang.
+app.get("/api/contracts/:id/tracklog", requireAuth, async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  try {
+    let paragraphs: string[] = [];
+    let clauseIds: string[] = [];
+    const isUpload = resolveDocumentSource(contract) === "upload";
+    if (isUpload) {
+      const base = await reviewBaseBuffer(db, contract);
+      if (base) {
+        // Markup lama yang belum pernah tercatat (dokumen sebelum fitur ini) disalin sekali ke Tracklog.
+        if (await backfillTracklogFromDocx(db, contract, base.buf, base.version)) saveDB(db);
+        paragraphs = await docxFinalParagraphs(base.buf);
+      }
+    } else {
+      const list = clauseTextsOf(contract);
+      paragraphs = list.map((x) => x.text); clauseIds = list.map((x) => x.id);
+    }
+    const entries = tracklogOf(loadDB()).filter((e) => e.contractId === contract.id && e.tenantId === contract.tenantId)
+      .slice().sort((a, b) => b.at.localeCompare(a.at))
+      .map((e) => {
+        if (e.kind === "event") return { ...e, resolved: { status: "not_found" as const, note: e.note || "" } };
+        const loc = !isUpload && e.location.clauseId
+          ? (() => {
+            const ci = clauseIds.indexOf(e.location.clauseId!);
+            const r = resolveLocation(e, ci >= 0 ? [paragraphs[ci]] : paragraphs);
+            return ci >= 0 && r.paragraphIndex !== undefined ? { ...r, paragraphIndex: ci } : r;
+          })()
+          : resolveLocation(e, paragraphs);
+        // Untuk plugin navigasi: kemunculan ke-berapa teks itu di paragrafnya + potongan paragraf (pencocokan bila indeks bergeser).
+        const para = loc.paragraphIndex !== undefined ? paragraphs[loc.paragraphIndex] || "" : "";
+        let occurrence = 0;
+        if (loc.status === "text" && loc.searchText && loc.start !== undefined) {
+          for (let at = para.indexOf(loc.searchText); at >= 0 && at < loc.start; at = para.indexOf(loc.searchText, at + 1)) occurrence++;
+        }
+        return { ...e, resolved: { ...loc, occurrence, paragraphText: para.slice(0, 120), clauseId: !isUpload && loc.paragraphIndex !== undefined ? clauseIds[loc.paragraphIndex] : undefined } };
+      });
+    res.json({ entries, documentSource: isUpload ? "upload" : "template", paragraphCount: paragraphs.length });
+  } catch (err: any) {
+    logger.error({ err, contractId: contract.id }, "Gagal membaca Tracklog");
+    res.status(500).json({ error: err?.message || "Gagal membaca Tracklog." });
+  }
+});
+
+// ===========================================================================================================
+// BASELINE KONTEN SESI REVIEW & VALIDITAS APPROVAL (lihat content-baseline.ts)
+//  - Tombol "Disetujui" internal & eksternal ditentukan oleh KONTEN (tampilan final) vs baseline sesi reviewer,
+//    bukan oleh ada/tidaknya markup, komentar, atau riwayat revisi.
+//  - Approval reviewer dibawa ke ronde berikutnya selama bagian dalam cakupannya tidak berubah.
+// ===========================================================================================================
+// Narasi pembuka didefinisikan di dalam startServer(); referensinya dipasang saat server mulai.
+let preambleComposer: ((db: any, contract: Contract) => string) | null = null;
+const internalSessionKey = (contract: Contract, step: ContractApprovalStep) => `int:${contract.approvalRound || 0}:${step.id}`;
+const externalSessionKey = (contract: Contract) => `ext:${contract.externalRoundCount || 0}`;
+
+function pendingSuggestionsOf(db: any, contract: Contract, view: "internal" | "external"): PendingSuggestion[] {
+  return ((db.clauseComments as ClauseComment[]) || [])
+    .filter((c) => c.contractId === contract.id && !c.parentId && !c.resolved
+      && (c.kind === "strike" || c.kind === "replace") && (!c.status || c.status === "pending")
+      && (view === "internal" || isExternallyVisibleComment(c)))
+    .map((c) => ({
+      id: c.id, clauseId: c.docAnchor ? `__doc__:${c.docAnchor.paraIndex}` : c.clauseId, kind: c.kind as "strike" | "replace",
+      quote: c.anchor?.quote || "", replacement: c.replacement, start: c.anchor?.start, end: c.anchor?.end,
+    }));
+}
+
+/** Sidik konten dokumen saat ini, seperti dilihat pihak internal (master) atau eksternal (salinan ronde). */
+async function contentSnapshotOf(db: any, contract: Contract, view: "internal" | "external"): Promise<ContentSnapshot & { documentVersion?: number }> {
+  const pending = pendingSuggestionsOf(db, contract, view);
+  // Usulan coret/ganti berjangkar paragraf dicatat di bagian tempat teksnya (lokasi tak pasti → masuk semua cakupan).
+  const pendingSection = () => {
+    if (!pending.length) return [];
+    const text = pending.slice().sort((a, b) => a.id.localeCompare(b.id))
+      .map((p) => `␟${p.clauseId}␟${p.kind}␟${p.quote}␟${p.kind === "replace" ? p.replacement || "" : ""}`).join("\n");
+    return [{ key: UNPLACED_KEY, title: "Usulan coret/ganti yang menunggu", text }];
+  };
+  if (resolveDocumentSource(contract) === "upload") {
+    if (view === "external" && contract.externalReviewCopy && contract.externalReviewCopy.round === (contract.externalRoundCount || 0)) {
+      const paras = await docxFinalParagraphs(await readStoredDocument(contract.externalReviewCopy.workFile, uploadDir));
+      return { ...docxSnapshotFromParagraphs(paras, pending), documentVersion: contract.externalReviewCopy.masterVersion };
+    }
+    const base = await reviewBaseBuffer(db, contract);
+    if (base) {
+      const paras = await docxFinalParagraphs(base.buf);
+      return { ...docxSnapshotFromParagraphs(paras, pending), documentVersion: base.version };
+    }
+    // Berkas non-Word (PDF/gambar) tidak bisa diubah di mode tinjau: identitas berkas = kontennya.
+    const versions = uploadedDocumentVersions(db, contract);
+    const cur = currentDocumentVersionNumber(contract, versions);
+    const file = versions.find((v) => v.version === cur)?.file || contract.currentDocument;
+    return { ...snapshotOf([{ key: "__file__", title: "Berkas dokumen", text: `file:${file?.sha256 || "-"}` }, ...pendingSection()]), documentVersion: cur };
+  }
+  const sections = templateSections({
+    preamble: preambleComposer ? preambleComposer(db, contract) : "",
+    clauses: (contract.clauses || []).map((c) => ({ id: c.id, title: c.title, content: c.content, order: c.order })),
+    variables: contract.variables as Record<string, string>,
+    pending: pending.filter((p) => !p.clauseId.startsWith("__doc__")),
+  });
+  return snapshotOf(sections);
+}
+
+function baselineFrom(snap: ContentSnapshot & { documentVersion?: number }, session: string): ReviewBaseline {
+  return { hash: snap.hash, length: snap.text.length, capturedAt: new Date().toISOString(), documentVersion: snap.documentVersion, session, sections: sectionHashes(snap) };
+}
+
+/** Pastikan langkah yang sedang giliran punya baseline (idempoten). Dipanggil setiap kali giliran berpindah. */
+async function ensureStepBaseline(contractId: string): Promise<void> {
+  try {
+    const pre = loadDB();
+    const c0 = (pre.contracts as Contract[]).find((c) => c.id === contractId);
+    const step0 = c0 && isInternalApprovalStage(c0.status) ? (c0.approvalSteps || []).find((st) => st.decision === "pending") : undefined;
+    if (!c0 || !step0 || (step0.baseline && step0.baseline.session === internalSessionKey(c0, step0))) return;
+    const snap = await contentSnapshotOf(pre, c0, "internal");
+    const db = loadDB();
+    const c = (db.contracts as Contract[]).find((x) => x.id === contractId);
+    const step = c ? (c.approvalSteps || []).find((st) => st.id === step0.id && st.decision === "pending") : undefined;
+    if (!c || !step || (step.baseline && step.baseline.session === internalSessionKey(c, step))) return;
+    step.baseline = baselineFrom(snap, internalSessionKey(c, step));
+    saveDB(db);
+  } catch (err) {
+    logger.warn({ err, contractId }, "Gagal mengambil baseline konten sesi review internal");
+  }
+}
+
+/** Baseline sesi eksternal ronde berjalan (Word: dari salinan yang dikirim; template: konten saat ronde dibuka). */
+async function ensureExternalBaseline(contractId: string): Promise<ReviewBaseline | null> {
+  try {
+    const pre = loadDB();
+    const c0 = (pre.contracts as Contract[]).find((c) => c.id === contractId);
+    if (!c0 || c0.status !== "ReviewEksternal") return null;
+    const round = c0.externalRoundCount || 0;
+    if (c0.externalBaseline && c0.externalBaseline.round === round) return c0.externalBaseline;
+    let snap: ContentSnapshot & { documentVersion?: number };
+    if (resolveDocumentSource(c0) === "upload") {
+      const copy = await ensureExternalCopy(c0);
+      if (copy) {
+        const s0 = await docxSnapshot(await readStoredDocument(copy.baselineFile, uploadDir));
+        snap = { ...s0, documentVersion: copy.masterVersion };
+      } else snap = await contentSnapshotOf(pre, c0, "external");
+    } else snap = await contentSnapshotOf(pre, c0, "external");
+    const db = loadDB();
+    const c = (db.contracts as Contract[]).find((x) => x.id === contractId);
+    if (!c) return null;
+    if (!c.externalBaseline || c.externalBaseline.round !== round) {
+      c.externalBaseline = { ...baselineFrom(snap, externalSessionKey(c)), round };
+      saveDB(db);
+    }
+    return c.externalBaseline;
+  } catch (err) {
+    logger.warn({ err, contractId }, "Gagal mengambil baseline konten sesi review eksternal");
+    return null;
+  }
+}
+
+function editorPendingFor(contract: Contract, userKey: string, session: string): boolean {
+  const v = contract.reviewEditorPending?.[userKey];
+  return !!v && v.split("|")[0] === session;
+}
+function setEditorPending(db: any, contract: Contract, userKey: string, session: string, dirty: boolean) {
+  const map = { ...(contract.reviewEditorPending || {}) };
+  if (dirty) map[userKey] = `${session}|${new Date().toISOString()}`; else delete map[userKey];
+  contract.reviewEditorPending = Object.keys(map).length ? map : undefined;
+}
+/** Document Server mengirim berkas / menutup editor → perubahan editor tidak lagi "belum tersimpan". */
+function clearEditorPending(contractId: string, _session: string, ...userKeys: string[]) {
+  const db = loadDB();
+  const c = (db.contracts as Contract[]).find((x) => x.id === contractId);
+  if (!c?.reviewEditorPending) return;
+  let changed = false;
+  for (const k of userKeys) if (k && c.reviewEditorPending[k]) { delete c.reviewEditorPending[k]; changed = true; }
+  if (!changed) return;
+  if (!Object.keys(c.reviewEditorPending).length) c.reviewEditorPending = undefined;
+  saveDB(db);
+}
+
+const GATE_MESSAGES: Record<string, string> = {
+  content_changed: "Belum bisa Disetujui: isi dokumen berubah dibanding saat sesi review Anda dimulai (termasuk perubahan spasi/tanda baca). Pilih \"Minta Revisi\", atau kembalikan isinya persis seperti semula.",
+  editor_unsaved: "Belum bisa Disetujui: masih ada perubahan di editor Word yang belum tersimpan. Tutup/simpan editor dulu, lalu periksa kembali.",
+};
+function gatePayload(snap: ContentSnapshot, gate: GateResult, baseline: ReviewBaseline | undefined | null) {
+  const titles = new Map(snap.sections.map((x) => [x.key, x.title] as const));
+  return {
+    canApprove: gate.canApprove, reason: gate.reason,
+    message: gate.canApprove ? null : GATE_MESSAGES[gate.reason] || null,
+    changedSections: gate.changedSections.map((k) => ({ key: k, title: titles.get(k) || (k === "__usulan__" ? "Usulan coret/ganti" : "Bagian yang dihapus") })),
+    baseline: baseline ? { capturedAt: baseline.capturedAt, documentVersion: baseline.documentVersion ?? null, session: baseline.session } : null,
+  };
+}
+
+/** Keadaan tombol Disetujui untuk reviewer internal yang sedang giliran. */
+async function internalGateFor(db: any, contract: Contract, userId: string) {
+  const step = (contract.approvalSteps || []).find((st) => st.decision === "pending");
+  if (!step) return null;
+  const session = internalSessionKey(contract, step);
+  const snap = await contentSnapshotOf(db, contract, "internal");
+  const baseline = step.baseline && step.baseline.session === session ? step.baseline : undefined;
+  const gate = evaluateApprovalGate(baseline, snap, { editorUnsaved: editorPendingFor(contract, userId, session) });
+  return { step, session, snap, baseline, gate };
+}
+
+app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.edit"), async (req: AuthedRequest, res) => {
   const db = loadDB();
   const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
@@ -4306,18 +4665,53 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
     return res.status(400).json({ error: "Penanggung jawab tidak boleh berperan sebagai Viewer." });
   }
 
-  const steps: ContractApprovalStep[] = approvers.map((u, i) => ({
-    id: "aps-" + Date.now() + "-" + i,
-    order: i + 1,
-    approverId: u!.id, approverName: u!.name, approverRole: u!.role,
-    decision: "pending",
-    // Hanya langkah PERTAMA yang giliranya mulai sekarang; langkah berikutnya
-    // baru diberi startedAt saat langkah sebelumnya disetujui, supaya SLA tiap
-    // orang dihitung dari saat bola benar-benar ada di tangannya.
-    startedAt: i === 0 ? new Date().toISOString() : undefined,
-  }));
+  // Konten saat diajukan = dasar baseline reviewer pertama & penilaian validitas approval lama.
+  let snap: (ContentSnapshot & { documentVersion?: number }) | null = null;
+  try { snap = await contentSnapshotOf(db, contract, "internal"); }
+  catch (err) { logger.warn({ err, contractId: contract.id }, "Gagal membaca konten saat pengajuan review"); }
+  const validKeys = new Set((snap?.sections || []).map((x) => x.key));
+  // Cakupan review per reviewer (opsional): { [approverId]: [kunci bagian] }. Kosong = seluruh dokumen.
+  const scopesIn: Record<string, unknown> = req.body.scopes && typeof req.body.scopes === "object" ? req.body.scopes : {};
+  // Ajukan ulang hasil revisi: approval reviewer yang cakupannya TIDAK berubah tetap berlaku (tidak diulang).
+  const isResubmission = !isFinalSubmit && !!contract.revisionStage;
+  const prevRound = isResubmission ? (contract.approvalHistory || []).slice().reverse().find((r) => r.outcome === "rejected" || r.outcome === "approved") : undefined;
+  const prevSteps = prevRound?.steps || [];
+  const plan = snap && prevRound ? planCarryOver(prevSteps.map((st) => ({ ...st, approvedSnapshot: st.approvedSnapshot })), approvers.map((u) => u!.id), snap) : null;
+  const now = new Date().toISOString();
+  const steps: ContractApprovalStep[] = approvers.map((u, i) => {
+    const prev = prevSteps.find((st) => st.approverId === u!.id);
+    const rawScope = Array.isArray(scopesIn[u!.id]) ? (scopesIn[u!.id] as unknown[]) : prev?.scope;
+    const scope = Array.isArray(rawScope) ? rawScope.filter((k): k is string => typeof k === "string" && (validKeys.size === 0 || validKeys.has(k))).slice(0, 200) : undefined;
+    const decision = plan?.get(u!.id);
+    const base: ContractApprovalStep = {
+      id: "aps-" + Date.now() + "-" + i,
+      order: i + 1,
+      approverId: u!.id, approverName: u!.name, approverRole: u!.role,
+      decision: "pending",
+      ...(scope && scope.length ? { scope } : {}),
+    };
+    if (decision?.carry && prev?.approvedSnapshot) {
+      return {
+        ...base, decision: "approved", decidedAt: prev.decidedAt, approvedSnapshot: prev.approvedSnapshot,
+        carriedOver: { fromRound: prevRound!.round, approvedAt: prev.decidedAt || prev.approvedSnapshot.at, reason: decision.reason },
+        comment: `Approval ronde ${prevRound!.round} tetap berlaku — ${decision.reason}.`,
+      };
+    }
+    return base;
+  });
+  // Selalu ada minimal satu reviewer yang meninjau hasil revisi.
+  if (!steps.some((st) => st.decision === "pending")) {
+    const last = steps[steps.length - 1];
+    Object.assign(last, { decision: "pending", decidedAt: undefined, approvedSnapshot: undefined, carriedOver: undefined, comment: undefined });
+  }
+  // Giliran pertama = reviewer pending PERTAMA (yang approval-nya dibawa dilewati). startedAt hanya untuk giliran
+  // ini supaya SLA tiap orang dihitung dari saat bola benar-benar ada di tangannya.
+  const firstPending = steps.find((st) => st.decision === "pending")!;
+  firstPending.startedAt = now;
+  if (snap) firstPending.baseline = { ...baselineFrom(snap, ""), session: "" }; // sesi diisi setelah nomor ronde naik
   contract.approvalSteps = steps;
   contract.approvalRound = (contract.approvalRound || 0) + 1;
+  if (firstPending.baseline) firstPending.baseline.session = internalSessionKey(contract, firstPending);
   contract.approvalSubmittedById = req.user!.id;
   (contract as any).approvalRoundStartedAt = new Date().toISOString();
   contract.approvalSubmittedByName = req.user!.name;
@@ -4337,28 +4731,45 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
   pushAudit(db, req, {
     contractId: contract.id, contractNumber: contract.contractNumber,
     action: closingRevision ? "Ajukan Ulang Persetujuan (Hasil Revisi)" : "Ajukan Review Internal",
-    details: `${closingRevision ? `Mengajukan ulang hasil revisi ${closingRevision} untuk` : "Mengajukan"} kontrak "${contract.title}" untuk review internal ${steps.map((s) => s.approverName).join(" → ")}`,
+    details: `${closingRevision ? `Mengajukan ulang hasil revisi ${closingRevision} untuk` : "Mengajukan"} kontrak "${contract.title}" untuk review internal ${steps.map((s) => s.approverName + (s.carriedOver ? " (approval tetap berlaku)" : "")).join(" → ")}`,
   });
+  for (const st of steps.filter((x) => x.carriedOver)) {
+    pushAudit(db, req, {
+      contractId: contract.id, contractNumber: contract.contractNumber, action: "Approval Tetap Berlaku",
+      details: `Persetujuan ${st.approverName} dari ronde ${st.carriedOver!.fromRound} dibawa ke ronde ${contract.approvalRound}: ${st.carriedOver!.reason}.`,
+    });
+  }
+  for (const [id, d] of plan || []) {
+    if (d.carry) continue;
+    const st = steps.find((x) => x.approverId === id);
+    if (st && prevSteps.some((p) => p.approverId === id && p.decision === "approved")) {
+      pushAudit(db, req, {
+        contractId: contract.id, contractNumber: contract.contractNumber, action: "Approval Perlu Diulang",
+        details: `${st.approverName} perlu meninjau ulang: ${d.reason}${d.changed.length ? ` (${d.changed.length} bagian berubah)` : ""}.`,
+      });
+    }
+  }
   pushNotif(db, tid, {
     title: "Kontrak Menunggu Persetujuan",
-    message: `Kontrak ${contract.contractNumber} diajukan untuk persetujuan — menunggu ${steps[0].approverName}.`,
+    message: `Kontrak ${contract.contractNumber} diajukan untuk persetujuan — menunggu ${firstPending.approverName}.`,
     type: "info", contractId: contract.id,
     // Review berurutan: hanya reviewer yang sedang giliran (+ pengaju) yang diberi tahu.
-    targetUserIds: Array.from(new Set([steps[0].approverId, req.user!.id])),
+    targetUserIds: Array.from(new Set([firstPending.approverId, req.user!.id])),
   });
   saveDB(db);
-  sendPushToUser(steps[0].approverId, {
+  sendPushToUser(firstPending.approverId, {
     title: "Menunggu Persetujuan Anda",
     body: `Kontrak ${contract.contractNumber} ("${contract.title}") menunggu review Anda.`,
     url: `/?contract=${contract.id}`,
     tag: `approval-${contract.id}`,
   }).catch((err) => logger.warn({ err }, "Push for submit-review failed"));
+  if (!firstPending.baseline) await ensureStepBaseline(contract.id);
 
-  res.json({ success: true, contract });
+  res.json({ success: true, contract: (loadDB().contracts as Contract[]).find((c) => c.id === contract.id) || contract });
 });
 
 // Approve/reject step approval matrix yang sedang giliran approver ybs.
-app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedRequest, res) => {
+app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
   const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
@@ -4391,16 +4802,16 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
   if (!currentStep) {
     return res.status(400).json({ error: "Tidak ada langkah persetujuan yang menunggu." });
   }
-  // Setujui hanya terblokir oleh masukan BARU (komentar/coret/ganti internal yang dibuat
-  // sejak giliran langkah ini dimulai). Track change lama yang masih terbuka tidak
-  // memblokir — yang menentukan hanya apakah reviewer menambah masukan baru.
+  // Disetujui ditentukan oleh KONTEN, bukan markup: konten sekarang (tampilan final) harus sama persis dengan
+  // baseline sesi reviewer ini. Komentar/markup lama/riwayat revisi tidak berpengaruh.
+  let approvedSnap: (ContentSnapshot & { documentVersion?: number }) | null = null;
   if (decision === "approved") {
-    const since = currentStep.startedAt || (contract as any).approvalRoundStartedAt || "";
-    const fresh = since
-      ? openReviewCommentIds(db, contract.id, (c) => !c.external && String(c.createdAt || "") >= since)
-      : openReviewCommentIds(db, contract.id, (c) => !c.external);
-    if (fresh.length > 0) {
-      return res.status(400).json({ error: `Belum bisa disetujui: ada ${fresh.length} masukan baru (komentar/usulan revisi) di giliran ini. Pilih "Minta Revisi", atau hapus masukan tersebut.` });
+    const g = await internalGateFor(db, contract, req.user!.id);
+    if (g) {
+      approvedSnap = g.snap;
+      if (!g.gate.canApprove) {
+        return res.status(409).json({ code: g.gate.reason === "editor_unsaved" ? "EDITOR_UNSAVED" : "CONTENT_CHANGED", error: GATE_MESSAGES[g.gate.reason], ...gatePayload(g.snap, g.gate, g.baseline) });
+      }
     }
   }
   // Admin OVERRIDE: admin/super_admin boleh memutuskan langkah mana pun atas
@@ -4429,6 +4840,10 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
   currentStep.decision = decision;
   currentStep.comment = (comment + overrideNote).trim() || undefined;
   currentStep.decidedAt = new Date().toISOString();
+  // Snapshot konten yang DISETUJUI — dasar menilai apakah approval ini masih berlaku di ronde berikutnya.
+  if (decision === "approved" && approvedSnap) {
+    currentStep.approvedSnapshot = { hash: approvedSnap.hash, sections: sectionHashes(approvedSnap), documentVersion: approvedSnap.documentVersion, at: currentStep.decidedAt };
+  }
   contract.updatedAt = new Date().toISOString();
 
   const archiveRound = (outcome: "approved" | "rejected") => {
@@ -4492,6 +4907,8 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
     // diajukan — kalau tidak, approver terakhir selalu terlihat terlambat
     // gara-gara lamanya orang-orang sebelum dia.
     nextStep.startedAt = new Date().toISOString();
+    // Giliran berikutnya mulai dari konten yang baru saja disetujui → itulah baseline sesinya.
+    if (approvedSnap) nextStep.baseline = baselineFrom(approvedSnap, internalSessionKey(contract, nextStep));
     pushAudit(db, req, {
       contractId: contract.id, contractNumber: contract.contractNumber,
       action: "Setujui Kontrak (Approval Matrix)",
@@ -4541,8 +4958,13 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
     // disetujui pihak eksternal sebelum matriks (alur lama, belum pernah
     // memakai alur baru) langsung FullyApproved seperti dulu.
     const legacyExternallyApproved = !contract.externalRoundCount && (contract.externalApprovals?.length || 0) > 0;
-    contract.status = legacyExternallyApproved ? "FullyApproved" : "ApprovedInternal";
-    const okMsg = legacyExternallyApproved
+    // Surat Pengakhiran: cukup persetujuan internal — tidak ada review/approval eksternal. Langsung Proses TTD;
+    // pihak eksternal nanti hanya menerima pemberitahuan (pengumuman rilis eksternal) setelah surat berlaku.
+    const isTerminationLetter = !!contract.terminatesContractId;
+    contract.status = legacyExternallyApproved || isTerminationLetter ? "FullyApproved" : "ApprovedInternal";
+    const okMsg = isTerminationLetter
+      ? "disetujui internal — Surat Pengakhiran langsung masuk Proses TTD (tanpa review eksternal)."
+      : legacyExternallyApproved
       ? "disetujui penuh — siap diunduh untuk TTD basah."
       : "disetujui internal — siap dikirim ke pihak eksternal untuk review.";
     pushAudit(db, req, {
@@ -4551,7 +4973,7 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
       details: `${req.user!.name} menyetujui langkah terakhir — kontrak "${contract.title}" ${okMsg}`,
     });
     pushNotif(db, tid, {
-      title: legacyExternallyApproved ? "Kontrak Disetujui Penuh" : "Kontrak Disetujui Internal",
+      title: legacyExternallyApproved || isTerminationLetter ? "Kontrak Disetujui Penuh" : "Kontrak Disetujui Internal",
       message: `Kontrak ${contract.contractNumber} ${okMsg}`,
       type: "success", contractId: contract.id,
     });
@@ -4567,6 +4989,55 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, (req: AuthedReques
   }
 
   res.json({ success: true, contract });
+});
+
+
+// Keadaan tombol "Disetujui" untuk user yang login (reviewer internal yang sedang giliran / pengganti / admin).
+// Daftar bagian dokumen (untuk memilih cakupan review per reviewer) + pratinjau approval mana yang tetap
+// berlaku bila diajukan ulang ke reviewer tertentu. Hanya-baca; keputusan final tetap dihitung di submit-review.
+app.get("/api/contracts/:id/review-sections", requireAuth, async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  try {
+    const snap = await contentSnapshotOf(db, contract, "internal");
+    const prevRound = contract.revisionStage ? (contract.approvalHistory || []).slice().reverse().find((r) => r.outcome === "rejected" || r.outcome === "approved") : undefined;
+    const ids = String(req.query.approverIds || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8);
+    const prevSteps = prevRound?.steps || [];
+    const plan = prevRound && ids.length ? planCarryOver(prevSteps, ids, snap) : null;
+    const title = new Map(snap.sections.map((x) => [x.key, x.title]));
+    res.json({
+      sections: snap.sections.map((x) => ({ key: x.key, title: x.title })),
+      previousScopes: Object.fromEntries(prevSteps.filter((st) => st.scope?.length).map((st) => [st.approverId, st.scope])),
+      carryOver: plan ? Object.fromEntries([...plan.entries()].map(([id, v]) => [id, { carry: v.carry, reason: v.reason, changed: v.changed.map((k) => title.get(k) || k) }])) : {},
+    });
+  } catch (err: any) { res.status(500).json({ error: err?.message || "Gagal membaca bagian dokumen." }); }
+});
+
+app.get("/api/contracts/:id/review-session", requireAuth, async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  if (!isInternalApprovalStage(contract.status)) return res.json({ active: false });
+  await ensureStepBaseline(contract.id);
+  const fresh = (loadDB().contracts as Contract[]).find((c) => c.id === contract.id)!;
+  const g = await internalGateFor(loadDB(), fresh, req.user!.id);
+  if (!g) return res.json({ active: false });
+  const me = [req.user!.id, ...(viewerOf(db, req).actingForIds || [])];
+  res.json({ active: true, isMyTurn: me.includes(g.step.approverId), stepId: g.step.id, session: g.session, ...gatePayload(g.snap, g.gate, g.baseline), editorUnsaved: g.gate.reason === "editor_unsaved" });
+});
+
+// Editor Word melaporkan ada/tidaknya perubahan yang BELUM tersimpan ke server (Document Server baru mengirim
+// berkas setelah editor ditutup). Selama "dirty", server menolak Disetujui; dibersihkan saat berkas diterima.
+app.post("/api/contracts/:id/review-session/activity", requireAuth, (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  const step = isInternalApprovalStage(contract.status) ? (contract.approvalSteps || []).find((st) => st.decision === "pending") : undefined;
+  if (!step) return res.json({ recorded: false });
+  setEditorPending(db, contract, req.user!.id, internalSessionKey(contract, step), req.body?.dirty !== false);
+  saveDB(db);
+  res.json({ recorded: true });
 });
 
 // Delete contract
@@ -5098,7 +5569,9 @@ app.get("/api/public/sign/:token/document", async (req, res) => {
     let loaded = await loadContractFileForView(f.contract);
     // Pihak eksternal selalu menerima PDF (rangkap 1): dokumen Word dikonversi dulu.
     if (!loaded.isPdf && /wordprocessingml|msword/i.test(loaded.mime)) {
-      loaded = { buf: await convertedPdfFor(loaded.buf), mime: "application/pdf", fileName: loaded.fileName.replace(/\.[^.]+$/, "") + ".pdf", isPdf: true };
+      // Markup & komentar internal dibuang dulu (salinan bersih) sebelum dijadikan PDF untuk pihak luar.
+      const clean = /wordprocessingml/i.test(loaded.mime) ? await externalFacingBuffer(loaded.buf, loaded.mime) : loaded.buf;
+      loaded = { buf: await convertedPdfFor(clean), mime: "application/pdf", fileName: loaded.fileName.replace(/\.[^.]+$/, "") + ".pdf", isPdf: true };
     }
     res.setHeader("Content-Type", loaded.mime); res.setHeader("Cache-Control", "private, no-store"); res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Content-Disposition", contentDisposition("inline", loaded.fileName));
@@ -5870,7 +6343,7 @@ app.get("/api/public/release/:token", async (req, res) => {
   }
   try {
     const loaded = await loadContractFileForView(contract);
-    let buf = loaded.buf;
+    let buf = loaded.isPdf ? loaded.buf : await externalFacingBuffer(loaded.buf, loaded.mime);
     if (loaded.isPdf && withSettingsDefaults(rawSettingsFor(db, contract.tenantId)).contractWatermark) {
       buf = await stampContractWatermark(buf, contract, "Pihak Eksternal (link publik)");
     }
@@ -6611,6 +7084,9 @@ app.get("/api/onlyoffice/plugin/clauses/:id", (req, res) => {
 // Plugin "Panel CLM": data/bahasa/tata letak dari dalam editor. Tautan bertoken (kind "plugin"); aksi diteruskan ke
 // endpoint yang sama dengan UI utama (word-layout / word-language) atas nama pengguna pembuka editor.
 const OO_PANEL_GUID = "asc.{5B2E8C41-7D3A-4F96-A1C8-3E9D0B6F2A57}";
+// Plugin sistem navigasi Tracklog: dipasang di editor INTERNAL (termasuk mode tinjau), tidak di editor pihak eksternal.
+const OO_NAV_GUID = "asc.{9E4C2A7B-31D8-4B5F-8C06-D72F1A93E4B8}";
+const navPluginFor = (req: express.Request) => ({ configUrl: `${ooPluginBase(req)}/onlyoffice-plugins/tracklog-nav/config.json`, guid: OO_NAV_GUID, options: {} });
 app.options("/api/onlyoffice/plugin/panel/:id/:action?", (_req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*"); res.setHeader("Access-Control-Allow-Headers", "content-type"); res.status(204).end();
 });
@@ -6698,7 +7174,8 @@ app.get("/api/contracts/:id/onlyoffice/config", requireAuth, async (req: AuthedR
   try { await readStoredDocument(ver.file, uploadDir); }
   catch { return res.status(410).json({ error: "File dokumen tidak ada di server Anda.", code: "FILE_MISSING" }); }
   // Boleh mengedit hanya: versi aktif, kontrak Draft, punya izin edit, dan diminta mode edit.
-  const canEdit = req.query.mode !== "view" && wanted === current && (
+  // Selama Review Eksternal master DIKUNCI (markup tamu digabung ke master; simpanan internal akan menimpanya).
+  const canEdit = req.query.mode !== "view" && wanted === current && contract.status !== "ReviewEksternal" && (
     (contract.status === "Draft" && hasPerm(req, "contract.edit")) ||
     (isFullAccessRole(req.user!.role) && REVIEW_DOC_STATUSES.includes(contract.status))); // tim Legal/Admin: tetap bisa mengedit selama tinjauan
   // Sesi baru per pembukaan editor; sesi yang sama menimpa versi yang dibuatnya sendiri.
@@ -6709,6 +7186,7 @@ app.get("/api/contracts/:id/onlyoffice/config", requireAuth, async (req: AuthedR
   const editorConfig = buildEditorConfig(oo, {
     contractId: contract.id, fileName: ver.file.fileName, version: wanted, sha256: ver.file.sha256,
     canEdit, keyVariant: CLAUSE_OVERRIDE_ROLES.includes(req.user!.role) ? "u" : "l", user: { id: req.user!.id, name: req.user!.name }, fileUrl, callbackUrl,
+    nav: navPluginFor(req),
     panel: {
       configUrl: `${ooPluginBase(req)}/onlyoffice-plugins/panel-clm/config.json`,
       guid: OO_PANEL_GUID,
@@ -6799,6 +7277,10 @@ app.post("/api/onlyoffice/callback/:id", async (req, res) => {
     if (c0.status !== "Draft" && !(isFullAccessRole(saver.role) && REVIEW_DOC_STATUSES.includes(c0.status))) {
       return fail("Dokumen hanya bisa diubah selagi kontrak berstatus Draft (atau oleh tim Legal/Admin saat tinjauan).");
     }
+    // Editor yang terlanjur terbuka sebelum Review Eksternal dimulai pun tidak boleh menimpa master.
+    if (c0.status === "ReviewEksternal") {
+      return fail("Dokumen terkunci selama Review Eksternal berjalan. Perubahan internal bisa dilakukan setelah ronde ini selesai.");
+    }
     const policy0 = clausePolicyMap(pre, c0.tenantId);
     if (Object.keys(policy0).length) {
       const vers0 = uploadedDocumentVersions(pre, c0);
@@ -6829,6 +7311,11 @@ app.post("/api/onlyoffice/callback/:id", async (req, res) => {
     const fileName = currentVer?.file?.fileName || "dokumen.docx";
     const file = buildDocumentRef(buf, stored, fileName, "docx", user.name);
     if (currentVer?.file && currentVer.file.sha256 === file.sha256) return res.json({ error: 0 }); // tidak ada perubahan isi
+    // Tracklog: perubahan langsung (tanpa markup) dihitung dari berkas sebelum disimpan.
+    if (currentVer?.file) {
+      try { await recordTracklogFromDirectEdit(db, contract, await readStoredDocument(currentVer.file, uploadDir), buf, user.name, current); }
+      catch (err) { logger.warn({ err, contractId: contract.id }, "Tracklog: gagal mencatat edit langsung"); }
+    }
 
     if (currentVer && (currentVer.working || currentVer.editSession === claims.session)) {
       // Draf kerja: simpan-otomatis menimpa draf yang sama, tidak menumpuk versi. Versi resmi dibuat user lewat "Simpan Versi Baru".
@@ -7158,6 +7645,7 @@ app.post("/api/contracts/:id/word-language", requireAuth, requirePerm("contract.
     // Ada coretan (Track Changes)? Versi bercoretan tetap tersimpan utuh di Riwayat Versi; penggantian bahasa
     // dikerjakan di salinan yang perubahannya sudah diterapkan, lalu disimpan sebagai versi berikutnya. Tanpa tombol tambahan.
     const hadMarks = await hasTrackedChanges(buf);
+    const markedBuf = buf; // markup sebelum diterapkan — disalin ke Tracklog supaya riwayatnya tidak hilang
     if (hadMarks) buf = await acceptAllChanges(buf);
     let stash = await loadLangStash(c0);
     const state = await readLanguage(buf, stash);
@@ -7185,6 +7673,9 @@ app.post("/api/contracts/:id/word-language", requireAuth, requirePerm("contract.
     contract.bilingualLayout = layout;
     await saveLangStash(contract, stash);
     pushAudit(db, req, { contractId: contract.id, contractNumber: contract.contractNumber, action: "Word Language", details: `${req.user!.name} mengubah bahasa dokumen Word menjadi ${label}${retranslate ? " dan memperbarui terjemahan" : ""}.` });
+    // Tracklog: markup lama dicatat dulu (bila belum), lalu peristiwa penerjemahan. Riwayat tidak dihapus.
+    await backfillTracklogFromDocx(db, contract, markedBuf, curNum, "Disalin dari markup sebelum bahasa dokumen diubah.");
+    tracklogEvent(db, contract, req.user!.name, "word-language", `Bahasa dokumen Word diubah menjadi ${label}${retranslate ? " (terjemahan diperbarui)" : ""}. Posisi markup lama mungkin tidak cocok lagi; riwayat tetap tersedia di Tracklog dan lokasinya dicari ulang.`, ver.version);
     saveDB(db);
     res.json({ success: true, contract, version: ver });
   } catch (err: any) {
@@ -7556,14 +8047,127 @@ async function reviewBaseBuffer(db: any, contract: Contract): Promise<{ buf: Buf
   return { buf, file, version: cur };
 }
 
-function reviewEditorConfig(oo: ReturnType<typeof onlyOfficeSettings>, contract: Contract, base: { file: StoredDocumentRef; version: number }, who: { id: string; name: string }) {
+// ---------------------------------------------------------------------------
+// PEMISAHAN MARKUP INTERNAL ↔ EKSTERNAL (lihat review-isolation.ts).
+// Berkas dokumen utama = MASTER: menyimpan SEMUA markup (internal + eksternal) dan hanya dibuka tim internal.
+// Pihak eksternal TIDAK PERNAH menerima master: tiap ronde dibuatkan SALINAN bersih (semua perubahan diterima —
+// jadi HASIL revisi internal terlihat — tetapi markup, komentar & daftar penulis dibuang dari DALAM berkas).
+// Markup eksternal dikerjakan di salinan itu lalu digabung kembali ke master dengan nama "(Pihak Eksternal)".
+// Ini dilakukan di server (berkas yang dikirim), bukan disembunyikan di tampilan.
+// ---------------------------------------------------------------------------
+const externalCopyInflight = new Map<string, Promise<ExternalReviewCopy | null>>();
+
+/** Salinan eksternal ronde berjalan; dibuat dari master saat pertama dibutuhkan (satu per ronde). */
+async function ensureExternalCopy(contract: Contract): Promise<ExternalReviewCopy | null> {
+  const round = contract.externalRoundCount || 0;
+  const existing = contract.externalReviewCopy;
+  if (existing && existing.round === round) return existing;
+  const running = externalCopyInflight.get(contract.id);
+  if (running) return running;
+  const job = (async () => {
+    const base = await reviewBaseBuffer(loadDB(), contract);
+    if (!base) return null;
+    const copyBuf = await buildExternalCopy(base.buf); // melempar error bila masih ada jejak internal (fail-closed)
+    const safeId = contract.id.replace(/[^\w-]/g, "");
+    const stored = await storeFile(copyBuf, `contractdoc-${safeId}-ext-r${round}-${Date.now()}.docx`, DOCX_MIME);
+    const ref = buildDocumentRef(copyBuf, stored, base.file.fileName.replace(/\.docx$/i, "") + " (salinan eksternal).docx", "docx", "Sistem");
+    const db = loadDB();
+    const fresh = (db.contracts as Contract[]).find((c) => c.id === contract.id);
+    if (!fresh) return null;
+    if (!fresh.externalReviewCopy || fresh.externalReviewCopy.round !== round) {
+      fresh.externalReviewCopy = { round, masterVersion: base.version, masterFile: base.file, baselineFile: ref, workFile: ref };
+      saveDB(db);
+    }
+    return fresh.externalReviewCopy ?? null;
+  })().finally(() => externalCopyInflight.delete(contract.id));
+  externalCopyInflight.set(contract.id, job);
+  return job;
+}
+
+/** Berkas .docx yang boleh dilihat/diunduh pihak eksternal: selalu salinan bersih, tidak pernah master. */
+async function externalSafeDocx(contract: Contract, buf: Buffer): Promise<Buffer> {
+  if (contract.status === "ReviewEksternal") {
+    const copy = await ensureExternalCopy(contract);
+    if (copy) return readStoredDocument(copy.workFile, uploadDir);
+  }
+  return buildExternalCopy(buf);
+}
+
+/** Berkas Word apa pun yang keluar ke pihak eksternal (link TTD/rilis) dibersihkan dulu; PDF/gambar apa adanya. */
+async function externalFacingBuffer(buf: Buffer, mime: string): Promise<Buffer> {
+  if (/wordprocessingml/i.test(mime) || sniffFormat(buf, "x.docx") === "docx") return buildExternalCopy(buf);
+  return buf;
+}
+
+/** Simpan hasil review eksternal: berkas kerja eksternal selalu disimpan; markupnya digabung ke master bila bisa. */
+async function saveExternalReviewResult(
+  contract: Contract, buf: Buffer, reviewer: string, ip: string | undefined,
+): Promise<{ ok: true; message?: undefined } | { ok: false; message: string }> {
+  const copy = contract.externalReviewCopy;
+  if (!copy || copy.round !== (contract.externalRoundCount || 0)) return { ok: false, message: "Salinan eksternal ronde ini tidak ditemukan." };
+  const baselineBuf = await readStoredDocument(copy.baselineFile, uploadDir);
+  // Penjaga: tamu hanya boleh menambah jejak. Tampilan "Original" harus sama dengan salinan yang dikirim.
+  if ((await originalTextOf(buf)) !== (await originalTextOf(baselineBuf))) return { ok: false, message: "Ada perubahan di luar Track Changes. Aktifkan Lacak Perubahan lalu ulangi." };
+  const safeId = contract.id.replace(/[^\w-]/g, "");
+  const prevWorkBuf = await readStoredDocument(copy.workFile, uploadDir);
+  const workStored = await storeFile(buf, `contractdoc-${safeId}-ext-r${copy.round}-work-${Date.now()}.docx`, DOCX_MIME);
+  const workRef = buildDocumentRef(buf, workStored, copy.baselineFile.fileName, "docx", reviewer);
+  // Selalu digabung dari master awal ronde + berkas kerja terbaru, sehingga simpan berulang tidak menggandakan markup.
+  const masterBuf = await unhideLegacyLanguage(await readStoredDocument(copy.masterFile, uploadDir));
+  const merged = await mergeExternalMarkup({ master: masterBuf, baseline: baselineBuf, returned: buf });
+  let mergedRef: StoredDocumentRef | null = null;
+  if (merged.ok) {
+    const mStored = await storeFile(merged.buf, `contractdoc-${safeId}-${Date.now()}-${Math.round(Math.random() * 1e9)}.docx`, DOCX_MIME);
+    mergedRef = buildDocumentRef(merged.buf, mStored, copy.masterFile.fileName, "docx", reviewer);
+  }
+
+  const db = loadDB();
+  const c = (db.contracts as Contract[]).find((x) => x.id === contract.id);
+  if (!c || !c.externalReviewCopy || c.externalReviewCopy.round !== copy.round) return { ok: false, message: "Ronde review eksternal sudah berganti." };
+  c.externalReviewCopy.workFile = workRef;
+  const actor = { user: { id: "external", name: reviewer, role: "External" }, ip, query: { tenantId: c.tenantId }, body: {} } as unknown as AuthedRequest;
+  const now = new Date().toISOString();
+  // Tracklog: perubahan eksternal baru (dibanding simpanan sebelumnya) dicatat terpisah dari markup.
+  await recordTracklogFromDocx(db, c, prevWorkBuf, buf, { source: "external-merge", side: "external", documentVersion: copy.masterVersion });
+  if (merged.ok && mergedRef) {
+    const versions = uploadedDocumentVersions(db, c);
+    const cur = currentDocumentVersionNumber(c, versions);
+    const curVer = versions.find((v) => v.version === cur);
+    if (curVer && (curVer.working || curVer.editMethod === "review")) {
+      curVer.file = mergedRef; curVer.updatedAt = now; curVer.updatedBy = reviewer;
+      c.currentDocument = mergedRef; c.updatedAt = now;
+    } else {
+      pushDocumentVersion(db, actor, c, mergedRef, { comment: "Tinjauan eksternal (Track Changes) — digabung ke master", basedOnVersion: copy.masterVersion, editMethod: "review" });
+    }
+    c.externalUnmerged = (c.externalUnmerged || []).filter((u) => u.round !== copy.round);
+    pushAudit(db, actor, {
+      contractId: c.id, contractNumber: c.contractNumber, action: "Review Track Changes",
+      details: `${reviewer} menyimpan markup eksternal ronde ${copy.round}; digabung ke master (${merged.stats.inserted} sisipan, ${merged.stats.deleted} coretan, ${merged.stats.comments} komentar, ${merged.stats.paragraphsAdded} paragraf baru). SHA-256 ${mergedRef.sha256.slice(0, 16)}…`,
+    });
+  } else if (!merged.ok) {
+    c.externalUnmerged = [...(c.externalUnmerged || []).filter((u) => u.round !== copy.round), { round: copy.round, savedAt: now, by: reviewer, file: workRef, reason: merged.reason }];
+    pushAudit(db, actor, {
+      contractId: c.id, contractNumber: c.contractNumber, action: "Review Eksternal Belum Digabung",
+      details: `${reviewer} menyimpan berkas review eksternal ronde ${copy.round}, tetapi belum bisa digabung otomatis ke master: ${merged.reason}. Master tidak diubah; berkas eksternal tersimpan utuh (SHA-256 ${workRef.sha256.slice(0, 16)}…).`,
+    });
+    pushNotif(db, c.tenantId, {
+      title: "Markup Eksternal Perlu Digabung Manual",
+      message: `Berkas review eksternal kontrak "${c.title}" tersimpan, tetapi belum bisa digabung otomatis ke master (${merged.reason}).`,
+      type: "warning", contractId: c.id,
+    });
+  }
+  saveDB(db);
+  return { ok: true };
+}
+
+function reviewEditorConfig(oo: ReturnType<typeof onlyOfficeSettings>, contract: Contract, base: { file: StoredDocumentRef; version: number }, who: { id: string; name: string }, keyVariant = "rv", nav?: { configUrl: string; guid: string; options: Record<string, unknown> }) {
   const session = randomUUID();
   const claims = { contractId: contract.id, version: base.version, userId: who.id, tenantId: contract.tenantId, session, reviewer: who.name };
   const fileUrl = `${oo.appUrl}/api/onlyoffice/review-file/${contract.id}?t=${encodeURIComponent(signLink(oo, { ...claims, kind: "rfile" }, OO_FILE_TTL))}`;
   const callbackUrl = `${oo.appUrl}/api/onlyoffice/review-callback/${contract.id}?t=${encodeURIComponent(signLink(oo, { ...claims, kind: "rcallback" }, OO_FILE_TTL))}`;
   return buildEditorConfig(oo, {
     contractId: contract.id, fileName: base.file.fileName, version: base.version, sha256: base.file.sha256,
-    canEdit: false, review: true, keyVariant: "rv", user: who, fileUrl, callbackUrl,
+    canEdit: false, review: true, keyVariant, user: who, fileUrl, callbackUrl, nav,
   });
 }
 
@@ -7578,7 +8182,7 @@ app.get("/api/contracts/:id/review-doc/config", requireAuth, async (req: AuthedR
   if (!canReviewContract(viewerOf(db, req), contract, actionOverridesFor(db, contract.tenantId))) return res.status(403).json({ error: "Anda belum ditunjuk untuk meninjau dokumen ini." });
   const base = await reviewBaseBuffer(db, contract);
   if (!base) return res.json({ enabled: false });
-  const config = reviewEditorConfig(oo, contract, base, { id: req.user!.id, name: req.user!.name });
+  const config = reviewEditorConfig(oo, contract, base, { id: req.user!.id, name: req.user!.name }, "rv", navPluginFor(req));
   res.json({ enabled: true, documentServerUrl: oo.publicUrl, config });
 });
 
@@ -7591,12 +8195,16 @@ app.get("/api/onlyoffice/review-file/:id", async (req, res) => {
   const contract = (db.contracts as Contract[]).find((c) => c.id === claims.contractId && c.tenantId === claims.tenantId);
   if (!contract) return res.status(404).end();
   try {
-    const base = await reviewBaseBuffer(db, contract);
-    if (!base) return res.status(404).end();
+    // Tamu eksternal HANYA dilayani salinan bersih ronde ini — tidak pernah master yang berisi markup internal.
+    const buf = claims.userId === "external"
+      ? (contract.externalReviewCopy && contract.externalReviewCopy.round === (contract.externalRoundCount || 0)
+        ? await readStoredDocument(contract.externalReviewCopy.workFile, uploadDir) : null)
+      : (await reviewBaseBuffer(db, contract))?.buf ?? null;
+    if (!buf) return res.status(404).end();
     res.setHeader("Content-Type", DOCX_MIME);
-    res.setHeader("Content-Length", base.buf.length);
+    res.setHeader("Content-Length", buf.length);
     res.setHeader("Cache-Control", "private, no-store");
-    res.send(base.buf);
+    res.send(buf);
   } catch (err) {
     logger.error({ err, contractId: contract.id }, "ONLYOFFICE: gagal membaca berkas tinjauan");
     res.status(500).end();
@@ -7613,6 +8221,9 @@ app.post("/api/onlyoffice/review-callback/:id", async (req, res) => {
   if (!ds) return res.status(403).json({ error: 1, message: "Tanda tangan Document Server tidak valid." });
   const status = Number(ds.status);
   logger.info({ contractId: req.params.id, status }, "ONLYOFFICE review-callback diterima");
+  const editorUsers: string[] = [claims.userId, ...(Array.isArray(ds.users) ? ds.users.map((u: unknown) => String(u)) : [])];
+  // 4 = editor ditutup tanpa perubahan → tidak ada lagi perubahan yang "belum tersimpan".
+  if (status === 4) { clearEditorPending(claims.contractId, "", ...editorUsers); return res.json({ error: 0 }); }
   if (status !== 2 && status !== 6) return res.json({ error: 0 });
   if (!isAllowedDsDownloadUrl(oo, ds.url)) return fail("Alamat hasil edit tidak diizinkan");
   try {
@@ -7625,6 +8236,15 @@ app.post("/api/onlyoffice/review-callback/:id", async (req, res) => {
     const contract = (db.contracts as Contract[]).find((c) => c.id === claims.contractId && c.tenantId === claims.tenantId);
     if (!contract) return fail("Kontrak tidak ditemukan");
     if (!REVIEW_DOC_STATUSES.includes(contract.status)) return fail("Dokumen tidak sedang dalam tahap tinjauan.");
+    if (claims.userId === "external") {
+      // Tamu eksternal bekerja di SALINAN bersih; markupnya digabung ke master (master tidak pernah dikirim ke tamu).
+      if (contract.status !== "ReviewEksternal") return fail("Review eksternal sedang tidak dibuka.");
+      const saved = await saveExternalReviewResult(contract, buf, claims.reviewer || "Pihak Eksternal", req.ip);
+      if (saved.ok) clearEditorPending(contract.id, externalSessionKey(contract), "external");
+      return saved.ok ? res.json({ error: 0 }) : fail(saved.message);
+    }
+    // Selama Review Eksternal berjalan, master dikunci: perubahan internal akan tertimpa saat markup eksternal digabung.
+    if (contract.status === "ReviewEksternal") return fail("Dokumen terkunci selama Review Eksternal berjalan. Perubahan internal bisa dilakukan setelah ronde ini selesai.");
     const base = await reviewBaseBuffer(db, contract);
     if (!base) return fail("Dokumen utama tidak ditemukan");
     // Penjaga: peninjau hanya boleh menambah jejak (Track Changes/komentar). Tampilan "Original" (semua perubahan
@@ -7635,7 +8255,7 @@ app.post("/api/onlyoffice/review-callback/:id", async (req, res) => {
     const key = `contractdoc-${contract.id.replace(/[^\w-]/g, "")}-${Date.now()}-${Math.round(Math.random() * 1e9)}.docx`;
     const stored = await storeFile(buf, key, DOCX_MIME);
     const file = buildDocumentRef(buf, stored, base.file.fileName, "docx", claims.reviewer || "Peninjau");
-    if (base.file.sha256 === file.sha256) return res.json({ error: 0 });
+    if (base.file.sha256 === file.sha256) { clearEditorPending(contract.id, "", ...editorUsers); return res.json({ error: 0 }); }
     const versions = uploadedDocumentVersions(db, contract);
     const curVer = versions.find((v) => v.version === base.version);
     if (curVer && (curVer.working || curVer.editMethod === "review")) {
@@ -7653,7 +8273,10 @@ app.post("/api/onlyoffice/review-callback/:id", async (req, res) => {
       contractId: contract.id, contractNumber: contract.contractNumber, action: "Review Track Changes",
       details: `${claims.reviewer || "Peninjau"} menyimpan perubahan tinjauan (Track Changes) · SHA-256 ${file.sha256.slice(0, 16)}…`,
     });
+    // Tracklog: perubahan baru (dibanding berkas sebelum disimpan) dicatat terpisah dari markup di berkas.
+    await recordTracklogFromDocx(db, contract, base.buf, buf, { source: "editor", side: "internal", documentVersion: base.version });
     saveDB(db);
+    clearEditorPending(contract.id, "", ...editorUsers);
     res.json({ error: 0 });
   } catch (err: any) {
     logger.error({ err, contractId: claims.contractId }, "ONLYOFFICE: gagal menyimpan hasil tinjauan");
@@ -7770,115 +8393,9 @@ app.post("/api/contracts/:id/document-versions/:version/restore", requireAuth, r
 });
 
 // 8. SMART RENEWAL ENGINE (klik perpanjang, AI atau sistem buat perpanjangan otomatis tahun berikutnya)
-app.post("/api/contracts/:id/renew", requireAuth, requirePerm("contract.edit"), (req: AuthedRequest, res) => {
-  const db = loadDB();
-  const tid = tenantOf(req);
-  const sourceContract = findOwnedContract(db, req, req.params.id);
-  if (sourceContract) {
-    // Perpanjangan hanya masuk akal untuk kontrak yang sudah PERNAH benar-
-    // benar berlaku (lolos matriks approval) — bukan Draft/OnReview/
-    // FullyApproved-belum-aktif. Cermin server-side dari gate tombol di UI
-    // (isContractRenewable) — pertahanan berlapis, bukan cuma sembunyikan tombol.
-    if (!wasEverInForce(sourceContract.status)) {
-      return res.status(400).json({ error: "Perpanjangan hanya bisa dibuat untuk kontrak yang sudah pernah aktif (lolos matriks approval)." });
-    }
-    // Guard against duplicate renewal drafts: if a non-terminal renewal
-    // already exists for this contract, point the caller at it instead of
-    // silently creating another one every time "Perpanjang" is clicked.
-    const existingRenewal = (db.contracts as Contract[]).find(
-      (c) => c.tenantId === tid && c.renewedFromId === sourceContract.id
-        && c.status !== "Terminated" && c.status !== "Archived",
-    );
-    if (existingRenewal) {
-      return res.status(409).json({
-        error: `Kontrak ini sudah punya draft perpanjangan (${existingRenewal.contractNumber}, status: ${existingRenewal.status}). Tinjau draft tersebut alih-alih membuat yang baru.`,
-        existingContractId: existingRenewal.id,
-      });
-    }
-
-    const currentYear = new Date().getFullYear().toString();
-
-    // Tentukan periode baru (default 1 tahun sejak akhir kontrak lama),
-    // tapi izinkan override dari preview/edit di UI perpanjangan.
-    const startObj = new Date(sourceContract.endDate);
-    // Tambah 1 hari dari tanggal selesai lama sebagai tgl mulai baru
-    startObj.setDate(startObj.getDate() + 1);
-    const endObj = new Date(startObj);
-    endObj.setFullYear(endObj.getFullYear() + 1); // Perpanjang otomatis 1 tahun
-
-    const { number: newContractNumber, seq: newNumberSeq } = generateContractNumber(db, tid, sourceContract.category, sourceContract.docType, currentYear, { platform: sourceContract.platform, company: sourceContract.companyCode, operator: (sourceContract as any).operator });
-    const newStartDate = req.body.startDate || startObj.toISOString().split("T")[0];
-    const newEndDate = req.body.endDate || endObj.toISOString().split("T")[0];
-
-    const renewedContract: Contract = {
-      ...sourceContract,
-      id: "ctr-" + Date.now(),
-      tenantId: tid,
-      contractNumber: newContractNumber,
-      numberSeq: newNumberSeq, // timpa numberSeq warisan dari sourceContract
-      renewedFromId: sourceContract.id,
-      title: req.body.title || `${sourceContract.title} (Renewal ${parseInt(currentYear, 10) + 1})`,
-      startDate: newStartDate,
-      endDate: newEndDate,
-      contractValue: req.body.contractValue !== undefined ? Number(req.body.contractValue) : sourceContract.contractValue,
-      // Dokumen baru (jika diunggah) terpisah dari dokumen kontrak sebelumnya;
-      // dokumen sourceContract tidak diubah sama sekali.
-      masterPdfUrl: req.body.masterPdfUrl || null,
-      status: "Draft", // Perpanjangan lahir sebagai draft — aktifkan setelah final
-      // Approval matrix TIDAK ikut ter-spread dari sourceContract — draft
-      // perpanjangan harus melalui pengajuan persetujuannya sendiri, bukan
-      // mewarisi matrix (yang sudah selesai/basi) milik kontrak asal.
-      approvalSteps: undefined,
-      approvalRound: undefined,
-      approvalSubmittedById: undefined,
-      approvalSubmittedByName: undefined,
-      approvalHistory: undefined,
-      // Review eksternal & siklus revisi juga milik kontrak asal — jangan
-      // diwarisi (token yang sama akan membuka 2 kontrak sekaligus).
-      externalReviewToken: undefined,
-      externalReviewExpiresAt: null,
-      externalReviewLocked: false,
-      externalAccessCode: undefined,
-      externalCodeExpiresAt: null,
-      terminationLetter: undefined,
-      externalApprovals: undefined,
-      externalRoundCount: undefined,
-      externalRounds: undefined,
-      revisionStage: null,
-      revisionHistory: undefined,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    // Update variables
-    renewedContract.variables = {
-      ...sourceContract.variables,
-      StartDate: renewedContract.startDate,
-      EndDate: renewedContract.endDate,
-      AgreementNumber: newContractNumber
-    };
-
-    db.contracts.push(renewedContract);
-
-    pushAudit(db, req, {
-      contractId: renewedContract.id,
-      contractNumber: renewedContract.contractNumber,
-      action: "Renew",
-      details: `Memperpanjang kontrak ${sourceContract.contractNumber} menjadi ${renewedContract.contractNumber} dengan masa berlaku baru`,
-    });
-    pushNotif(db, tid, {
-      title: "Perpanjangan Kontrak Dibuat",
-      message: `Kontrak perpanjangan otomatis ${renewedContract.contractNumber} telah di-generate. Silakan tinjau pasal-pasalnya sebelum diaktifkan.`,
-      type: "success",
-      contractId: renewedContract.id,
-    });
-
-    saveDB(db);
-    res.json({ success: true, contract: renewedContract });
-  } else {
-    res.status(404).json({ error: "Contract not found" });
-  }
-});
+// Fitur "Perpanjang Kontrak" (POST /api/contracts/:id/renew) DIHAPUS. Kontrak yang perlu berlanjut dibuat
+// sebagai dokumen baru atau Addendum. Field lama `renewedFromId` / `isAutoRenew` pada data kontrak dibiarkan
+// (tidak dibaca lagi) supaya data historis tetap utuh — tidak ada tabel/kolom yang dihapus.
 
 
 // 9. AUDIT TRAILS & NOTIFICATIONS
@@ -8405,6 +8922,7 @@ function seedExternalTaxonomy() {
 }
 
 async function startServer() {
+  preambleComposer = composeContractPreambleText;
   await initFirebaseDB();
   migrateLegacyContracts();
   seedExternalTaxonomy();
@@ -8681,7 +9199,7 @@ app.post("/api/ai/compare-matrix-notes", requireAuth, async (req, res) => {
     const list = rows.map((r: any, i: number) => `#${i}\nStatus: ${r.status}\nLAMA: ${String(r.oldText || "-").slice(0, 900)}\nBARU: ${String(r.newText || "-").slice(0, 900)}`).join("\n\n");
     const response = await ai.models.generateContent({
       model: "gemini-3.5-flash",
-      contents: `Anda analis hukum kontrak Indonesia. Untuk tiap pasal di bawah, tulis SATU kalimat implikasi hukum/bisnis dari perubahannya (Bahasa Indonesia, ringkas, tanpa mengarang dasar hukum). Balas JSON: {"notes":[{"i":0,"note":"..."}]}.\n\n${list}`,
+      contents: `Anda membantu staf legal memahami perubahan narasi kontrak (Bahasa Indonesia). Untuk tiap narasi di bawah, tulis SATU kalimat tentang potensi konsekuensi perubahan terhadap hak, kewajiban, atau ketentuan para pihak. Status "pindah"/"tetap" berarti isinya sama — jangan menganggapnya perubahan substansi. Tulis sebagai analisis informatif ("dapat", "berpotensi"), BUKAN nasihat hukum atau keputusan; jangan mengarang dasar hukum/pasal undang-undang. Balas JSON: {"notes":[{"i":0,"note":"..."}]}.\n\n${list}`,
       config: { responseMimeType: "application/json" },
     });
     const out: any = parseAiJson(response.text);
@@ -9353,8 +9871,19 @@ app.put("/api/contracts/:id/comments/:cid", requireAuth, (req: AuthedRequest, re
       return res.status(403).json({ error: `Usulan diterima/ditolak oleh pembuat dokumen (${parent.approvalSubmittedByName || parent.createdByName || "pengaju"}).` });
     }
     if (comment.kind !== "strike" && comment.kind !== "replace") return res.status(400).json({ error: "Hanya usulan coret/ganti yang punya status." });
+    const prevStatus = comment.status;
     comment.status = req.body.status;
     comment.resolved = req.body.status !== "pending";
+    if (parent && req.body.status !== prevStatus && req.body.status !== "pending") {
+      pushTracklog(db, {
+        tenantId: parent.tenantId, contractId: parent.id, kind: comment.kind === "replace" ? "replace" : "delete",
+        before: comment.anchor?.quote || "", after: comment.kind === "replace" ? comment.replacement || "" : "",
+        author: comment.userName, authorSide: comment.external ? "external" : "internal", at: new Date().toISOString(),
+        location: { clauseId: comment.clauseId, section: comment.clauseTitle, paragraphIndex: comment.docAnchor?.paraIndex },
+        language: parent.sourceLanguage === "en" ? "en" : "id", source: "suggestion",
+        note: `Usulan ${req.body.status === "accepted" ? "DITERIMA" : "DITOLAK"} oleh ${req.user!.name}.`,
+      });
+    }
   }
   // Ubah sorotan/highlight komentar (mis. penulis salah menyorot kalimat
   // saat pertama membuat) — sama seperti edit teks, hanya pemilik/admin/legal.
@@ -9414,7 +9943,26 @@ app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("
       ? "Review eksternal baru bisa dibuka setelah dokumen disetujui internal. Ajukan persetujuan internal dulu."
       : "Review eksternal hanya untuk kontrak yang sudah disetujui internal dan belum masuk proses TTD." });
   }
+  // Surat Pengakhiran TIDAK punya review/approval eksternal — pihak eksternal hanya menerima pemberitahuan.
+  if (contract.terminatesContractId) {
+    return res.status(409).json({ code: "TERMINATION_NO_EXTERNAL_REVIEW", error: "Surat Pengakhiran tidak melalui review eksternal. Setelah disetujui internal, surat langsung masuk proses TTD dan pihak eksternal menerima pemberitahuan." });
+  }
   const openingNewRound = contract.status === "ApprovedInternal";
+  // Gerbang kirim: hasil revisi internal harus sudah DITERAPKAN ke isi dokumen sebelum dilihat pihak eksternal.
+  //  - Dokumen Word: salinan eksternal otomatis menerima semua Track Changes (hasil akhir terlihat, markup tidak).
+  //  - Dokumen template: usulan coret/ganti internal yang masih menunggu belum mengubah isi pasal — kalau dikirim
+  //    sekarang pihak eksternal akan melihat teks SEBELUM revisi. Jadi usulan itu wajib diterima/ditolak dulu.
+  //  Komentar diskusi biasa tidak menghalangi (tetap internal, tidak pernah dikirim).
+  if (openingNewRound && resolveDocumentSource(contract) !== "upload") {
+    const pendingInternal = ((db.clauseComments as ClauseComment[]) || []).filter((c) => c.contractId === contract.id
+      && !c.parentId && !c.external && !c.resolved && (c.kind === "strike" || c.kind === "replace") && (!c.status || c.status === "pending"));
+    if (pendingInternal.length) {
+      return res.status(409).json({
+        code: "OPEN_INTERNAL_REVIEW",
+        error: `Masih ada ${pendingInternal.length} usulan coret/ganti internal yang belum diterima/ditolak. Putuskan dulu supaya pihak eksternal melihat hasil revisi terbaru.`,
+      });
+    }
+  }
   // Link yang masih berlaku dipakai ulang (jangan diputar tiap klik) supaya link
   // yang sudah dikirim ke pihak eksternal tidak mati. Putar token = disable dulu.
   const tokenStillValid = !!contract.externalReviewToken
@@ -9461,6 +10009,7 @@ app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("
   contract.updatedAt = new Date().toISOString();
   pushAudit(db, req, { contractId: contract.id, contractNumber: contract.contractNumber, action: openingNewRound ? "Kirim ke Review Pihak Kedua" : "Enable External Review", details: `${openingNewRound ? `Membuka Review Pihak Kedua ronde ${contract.externalRoundCount}` : "Membuat link review pihak kedua"}${contract.externalReviewExpiresAt ? ` (kadaluarsa ${new Date(contract.externalReviewExpiresAt).toLocaleDateString("id-ID")})` : ""}.` });
   saveDB(db);
+  if (openingNewRound) void ensureExternalBaseline(contract.id);
   res.json({ success: true, token: contract.externalReviewToken, expiresAt: contract.externalReviewExpiresAt, accessCode: contract.externalAccessCode, codeExpiresAt: contract.externalCodeExpiresAt || null, url: `${shareBaseUrl(req)}/?reviewToken=${contract.externalReviewToken}`, contract });
 });
 
@@ -9516,7 +10065,10 @@ app.post("/api/contracts/:id/skip-external-review", requireAuth, requirePerm("re
   if (contract.status !== "ApprovedInternal") {
     return res.status(409).json({ error: "Review eksternal hanya bisa dilewati saat kontrak berstatus Disetujui Internal." });
   }
-  const reason = String(req.body?.reason || "").trim();
+  // Surat Pengakhiran memang tidak punya review eksternal (data lama yang terlanjur berhenti di Disetujui
+  // Internal dilanjutkan tanpa alasan tambahan).
+  const reason = String(req.body?.reason || "").trim()
+    || (contract.terminatesContractId ? "Surat Pengakhiran tidak melalui review eksternal" : "");
   if (!reason) return res.status(400).json({ error: "Alasan wajib diisi untuk melewati review pihak kedua." });
   contract.status = "FullyApproved";
   contract.updatedAt = new Date().toISOString();
@@ -9560,6 +10112,8 @@ function resolveExternalReview(token: string): Contract | null {
   const db = loadDB();
   const contract = (db.contracts as Contract[]).find((c) => c.externalReviewToken === token);
   if (!contract) return null;
+  // Surat Pengakhiran tidak pernah punya antrean review eksternal (token lama dari data sebelum perbaikan ikut mati).
+  if (contract.terminatesContractId) return null;
   if (contract.externalReviewExpiresAt && new Date(contract.externalReviewExpiresAt) < new Date()) return null;
   return contract;
 }
@@ -9969,6 +10523,8 @@ app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.edit
       action: "Terjemahkan Kontrak",
       details: `Menerjemahkan ${contract.clauses.length} pasal dari ${from} ke ${to}`,
     });
+    // Tracklog tidak disentuh oleh penerjemahan — hanya ditandai sebagai peristiwa supaya urutan riwayat jelas.
+    tracklogEvent(db, contract, req.user!.name, "translate", `Dokumen diterjemahkan dari ${from} ke ${to}. Riwayat perubahan sebelumnya tetap tersimpan; lokasinya dicari ulang pada teks sumber.`);
     saveDB(db);
     res.json({ success: true, contract });
   } catch (err) {
@@ -10136,6 +10692,9 @@ app.get("/api/external-review/:token/document", apiLimiter, async (req, res) => 
       buf = await convertedDocxFor(buf);
       mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     }
+    // Fail-closed: berkas Word untuk tamu selalu salinan bersih (hasil revisi internal sudah diterapkan, tanpa
+    // markup/komentar/penulis internal), bukan master.
+    if (/wordprocessingml/i.test(mime)) buf = await externalSafeDocx(contract, buf);
     res.setHeader("Content-Type", mime);
     res.setHeader("Content-Length", buf.length);
     res.setHeader("Cache-Control", "private, no-store");
@@ -10156,10 +10715,9 @@ app.get("/api/external-review/:token/review-doc/config", apiLimiter, async (req,
   if (contract.externalReviewLocked || contract.status !== "ReviewEksternal") return res.status(403).json({ error: "Review eksternal sedang tidak dibuka." });
   const name = String(req.query.name || "").replace(/[<>"]/g, "").trim().slice(0, 60);
   if (!name) return res.status(400).json({ error: "Isi nama Anda dulu supaya perubahan Anda tercatat." });
-  const db = loadDB();
-  const base = await reviewBaseBuffer(db, contract);
-  if (!base) return res.json({ enabled: false });
-  const config = reviewEditorConfig(oo, contract, base, { id: "external", name: `${name} (Pihak Eksternal)` });
+  const copy = await ensureExternalCopy(contract);
+  if (!copy) return res.json({ enabled: false });
+  const config = reviewEditorConfig(oo, contract, { file: copy.workFile, version: copy.masterVersion }, { id: "external", name: `${name} (Pihak Eksternal)` }, "rx");
   res.json({ enabled: true, documentServerUrl: oo.publicUrl, config });
 });
 
@@ -10167,14 +10725,47 @@ app.get("/api/external-review/:token/review-changes", apiLimiter, async (req, re
   const contract = resolveExternalReview(req.params.token);
   if (!contract) return res.status(404).json({ error: "Link review tidak valid atau sudah kadaluarsa." });
   if (externalReviewPaused(contract)) return res.status(423).json({ error: EXTERNAL_PAUSED_MSG, paused: true });
-  try { res.json(await changeHistoryOf(contract)); }
-  catch (err: any) { res.status(500).json({ error: err?.message || "Gagal membaca riwayat perubahan." }); }
+  try {
+    // Riwayat yang dilihat tamu dibaca dari SALINAN eksternal (hanya markup eksternal ronde ini), bukan dari master.
+    const copy = contract.status === "ReviewEksternal" ? await ensureExternalCopy(contract)
+      : contract.externalReviewCopy?.round === (contract.externalRoundCount || 0) ? contract.externalReviewCopy : null;
+    if (!copy) return res.json({ hasReview: false, changes: [], comments: [] });
+    const hist = await readChangeHistory(await readStoredDocument(copy.workFile, uploadDir));
+    res.json({ hasReview: hist.changes.length + hist.comments.length > 0, updatedAt: copy.workFile.uploadedAt, ...hist });
+  } catch (err: any) { res.status(500).json({ error: err?.message || "Gagal membaca riwayat perubahan." }); }
+});
+
+// PUBLIK (dijaga token) — keadaan tombol Setuju/OK tamu: konten salinan eksternal vs baseline ronde ini.
+app.get("/api/external-review/:token/review-session", apiLimiter, async (req, res) => {
+  const contract = resolveExternalReview(req.params.token);
+  if (!contract) return res.status(404).json({ error: "Link review tidak valid atau sudah kadaluarsa." });
+  if (externalReviewPaused(contract)) return res.status(423).json({ error: EXTERNAL_PAUSED_MSG, paused: true });
+  if (contract.status !== "ReviewEksternal") return res.json({ active: false });
+  try {
+    const baseline = await ensureExternalBaseline(contract.id);
+    const fresh = (loadDB().contracts as Contract[]).find((c) => c.id === contract.id)!;
+    const snap = await contentSnapshotOf(loadDB(), fresh, "external");
+    const gate = evaluateApprovalGate(baseline || undefined, snap, { editorUnsaved: editorPendingFor(fresh, "external", externalSessionKey(fresh)) });
+    const p = gatePayload(snap, gate, baseline);
+    res.json({ active: true, canApprove: p.canApprove, reason: p.reason, message: p.message, changedSections: p.changedSections, baseline: p.baseline ? { capturedAt: p.baseline.capturedAt } : null });
+  } catch (err: any) { res.status(500).json({ error: err?.message || "Gagal memeriksa sesi review." }); }
+});
+app.post("/api/external-review/:token/review-session/activity", apiLimiter, (req, res) => {
+  const contract = resolveExternalReview(req.params.token);
+  if (!contract) return res.status(404).json({ error: "Link review tidak valid atau sudah kadaluarsa." });
+  if (externalReviewPaused(contract)) return res.status(423).json({ error: EXTERNAL_PAUSED_MSG, paused: true });
+  if (contract.status !== "ReviewEksternal" || contract.externalReviewLocked) return res.json({ recorded: false });
+  const db = loadDB();
+  const live = (db.contracts as Contract[]).find((c) => c.id === contract.id)!;
+  setEditorPending(db, live, "external", externalSessionKey(live), req.body?.dirty !== false);
+  saveDB(db);
+  res.json({ recorded: true });
 });
 
 // PUBLIK — tamu eksternal klik "OK / Setuju" (klausul sudah sesuai). Sekali
 // disetujui, sesi ini TERKUNCI (tak bisa komentar/setuju lagi lewat token yang
 // sama) sampai pemilik dokumen membuka akses kembali (endpoint /unlock di atas).
-app.post("/api/external-review/:token/approve", apiLimiter, (req, res) => {
+app.post("/api/external-review/:token/approve", apiLimiter, async (req, res) => {
   const contract = resolveExternalReview(req.params.token);
   if (!contract) return res.status(404).json({ error: "Link review tidak valid atau sudah kadaluarsa." });
   if (externalReviewPaused(contract)) return res.status(423).json({ error: EXTERNAL_PAUSED_MSG, paused: true });
@@ -10183,6 +10774,17 @@ app.post("/api/external-review/:token/approve", apiLimiter, (req, res) => {
   }
   const name = String(req.body?.name || "").trim();
   if (!name) return res.status(400).json({ error: "Nama wajib diisi." });
+  // Setuju/OK hanya bila konten salinan eksternal sama persis dengan yang dikirim di ronde ini.
+  if (contract.status === "ReviewEksternal") {
+    const baseline = await ensureExternalBaseline(contract.id);
+    const cur = (loadDB().contracts as Contract[]).find((c) => c.id === contract.id)!;
+    const snap = await contentSnapshotOf(loadDB(), cur, "external");
+    const gate = evaluateApprovalGate(baseline || undefined, snap, { editorUnsaved: editorPendingFor(cur, "external", externalSessionKey(cur)) });
+    if (!gate.canApprove) {
+      const p = gatePayload(snap, gate, baseline);
+      return res.status(409).json({ code: gate.reason === "editor_unsaved" ? "EDITOR_UNSAVED" : "CONTENT_CHANGED", error: gate.reason === "editor_unsaved" ? "Masih ada perubahan di editor yang belum tersimpan. Tutup editor dulu, lalu coba lagi." : "Anda mengubah isi dokumen pada ronde ini. Gunakan \"Ajukan Revisi\", atau kembalikan isinya persis seperti semula.", canApprove: false, reason: gate.reason, changedSections: p.changedSections });
+    }
+  }
   const db = loadDB();
   const live = (db.contracts as Contract[]).find((c) => c.id === contract.id)!;
   if (!live.externalApprovals) live.externalApprovals = [];
@@ -10203,6 +10805,7 @@ app.post("/api/external-review/:token/approve", apiLimiter, (req, res) => {
   });
   if (finalStage) startFinalInternalReview(db, live);
   saveDB(db);
+  if (finalStage) await ensureStepBaseline(live.id);
   res.json({ success: true });
 });
 

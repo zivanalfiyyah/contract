@@ -1,0 +1,23 @@
+{
+  "name": "Navigasi Tracklog",
+  "nameLocale": { "id": "Navigasi Tracklog", "en": "Tracklog Navigation" },
+  "guid": "asc.{9E4C2A7B-31D8-4B5F-8C06-D72F1A93E4B8}",
+  "version": "1.0.0",
+  "variations": [
+    {
+      "description": "Sistem (tanpa tampilan): menerima perintah dari panel Tracklog aplikasi untuk menuju & menyorot teks perubahan.",
+      "descriptionLocale": { "id": "Sistem (tanpa tampilan): menuju & menyorot teks dari panel Tracklog aplikasi." },
+      "url": "index.html",
+      "icons": ["icon.png", "icon.png"],
+      "isViewer": true,
+      "EditorsSupport": ["word"],
+      "isVisual": false,
+      "isSystem": true,
+      "isModal": false,
+      "isInsideMode": false,
+      "initDataType": "none",
+      "initData": "",
+      "buttons": []
+    }
+  ]
+}

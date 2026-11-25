@@ -1,5 +1,52 @@
 # Changelog & Panduan Migrasi
 
+## [Unreleased #35] — Validasi alur approval: perbaikan hasil audit
+
+### Perbaikan
+- **Carry-over reviewer seluruh dokumen**: approval tidak lagi dibatalkan bila yang berubah hanya nomor/posisi pasal (isi tiap pasal sama). Dinilai per bagian, bukan dari sidik seluruh teks. Tombol Disetujui tetap ketat (perubahan posisi tetap = perubahan konten sesi).
+- **Usulan coret/ganti tertunda pada dokumen Word (mode tanpa editor, `docAnchor`)** kini dihitung di pasal tempat teksnya berada. Sebelumnya dikumpulkan di satu bagian terpisah yang tidak termasuk cakupan reviewer, sehingga approval bercakupan bisa terbawa walau ada usulan (mis. dari pihak eksternal) di pasalnya. Lokasi yang tidak bisa dipastikan dianggap mengenai semua cakupan.
+- **Master dikunci selama Review Eksternal juga di editor utama**: editor dibuka hanya-baca dan callback simpan ditolak. Sebelumnya simpanan Legal/Admin lewat editor utama bisa menimpa master dan menghapus markup tamu yang baru digabung.
+- **Tracklog mencatat edit langsung (tanpa Track Changes) di editor utama**, dihitung dari selisih tampilan final per pasal. Menerima perubahan terlacak tidak menggandakan entri.
+
+### Uji
+- `scripts/integration/audit-carryover.mjs` (10 skenario carry-over, termasuk revisi eksternal diterima/ditolak/tertunda).
+- `scripts/integration/word-e2e.ts` (alur penuh dokumen Word lewat jalur callback ONLYOFFICE dengan Document Server tiruan).
+- Jalankan: `IT_SCRIPT=<berkas> bash scripts/integration/run-it.sh`.
+
+### Data
+- Tidak ada perubahan skema. Approval lama yang disimpan saat ada usulan `docAnchor` tertunda bisa diminta ditinjau ulang sekali (arah aman).
+
+## [Unreleased #34] — Disetujui berbasis konten, reviewer dinamis, isolasi eksternal dipulihkan, Tracklog, perbandingan narasi
+
+### Ringkasan
+- **Dashboard**: tombol di kotak "Yang Perlu Saya Setujui" kini **Review** (sebelumnya "Putuskan").
+- **Disetujui berbasis konten (menggantikan aturan #33)**: tombol Disetujui (internal) dan Setuju/OK (eksternal) ditentukan oleh **isi dokumen** dibanding *baseline* sesi reviewer — bukan jumlah/keberadaan markup, komentar, atau status Track Changes.
+  - Isi = teks akhir (semua perubahan diterima + usulan coret/ganti yang masih tertunda). Satu spasi atau tanda baca pun dihitung perubahan; dikembalikan persis → tombol aktif lagi.
+  - Baseline per pengguna & per sesi (`int:<ronde>:<stepId>` / `ext:<ronde>`), diambil saat giliran dimulai. Setelah revisi, ronde baru = baseline baru → tombol aktif walau markup lama masih ada.
+  - Perubahan editor Word yang belum tersimpan dilaporkan (`review-session/activity`) dan menahan persetujuan sampai berkas diterima server.
+  - Server menolak dengan **409** `CONTENT_CHANGED` / `EDITOR_UNSAVED`; tampilan hanya mencerminkan.
+  - Modul: `content-baseline.ts`, `src/review-gate.ts`.
+- **Reviewer internal dinamis & approval independen**: 1..8 reviewer pilihan (tanpa nama/peran yang di-hardcode) dengan **cakupan opsional per reviewer** (bagian/pasal). Saat revisi diajukan ulang, approval reviewer yang cakupannya **tidak berubah** sejak ia menyetujui **tetap berlaku** (`carriedOver`); hanya reviewer yang terdampak (atau yang meminta revisi) mengulang. Keabsahan dihitung dari hash isi per bagian (nomor pasal diabaikan sehingga penomoran ulang tidak membatalkan approval).
+  - Endpoint baru: `GET /api/contracts/:id/review-sections` (daftar bagian + pratinjau approval yang tetap berlaku). `submit-review` menerima `scopes`.
+- **Isolasi internal ↔ eksternal dipulihkan**: commit `2d77cff` melepas sambungan `review-isolation.ts` sehingga pihak eksternal kembali menerima berkas master berisi markup internal (kebocoran data). Kini semua jalur eksternal (editor, `/document`, `/review-changes`, unduhan TTD publik, tautan rilis) membaca **salinan bersih**; markup tamu digabung ke master; master tetap menyimpan seluruh riwayat.
+- **Surat pemutusan** tidak masuk review/revisi/persetujuan eksternal: setelah approval internal terakhir langsung **Proses TTD**; membuka review eksternal untuk surat ditolak (409 `TERMINATION_NO_EXTERNAL_REVIEW`). Tampilan menyembunyikan tombol kirim ke pihak kedua dan menampilkan "Lanjutkan ke Proses TTD" untuk surat lama yang tertahan di Disetujui Internal.
+- **Perpanjang Kontrak dihapus**: menu, tombol, modal, checkbox perpanjangan otomatis, teks penjelas, dan endpoint `POST /api/contracts/:id/renew`. Field `renewedFromId` / `isAutoRenew` dibiarkan di data (ditandai *deprecated*) agar riwayat kontrak lama tetap terbaca; `isAutoRenew` tidak bisa diaktifkan lagi.
+- **Perbandingan berbasis narasi** (`src/narrative-compare.ts`, `POST /api/compare/narrative`): narasi dipasangkan menurut kemiripan isi (nomor pasal hanya pendukung). Status *tetap / pindah / diubah / baru / dihapus*, diff kata, kolom **Implikasi** (aturan otomatis + catatan AI opsional, berlabel informatif — bukan nasihat hukum). Bisa membandingkan dengan berkas `.docx` unggahan (tidak disimpan). Menggantikan Matriks Sandingan lama yang mencocokkan berdasarkan judul/posisi.
+- **Tracklog** (`tracklog.ts`, tabel `tracklog_entries`, `GET /api/contracts/:id/tracklog`, khusus internal): riwayat perubahan *append-only* terpisah dari markup editor — id unik, teks sebelum/sesudah, pengguna, waktu, versi, bagian, paragraf, konteks. Dicatat dari simpan editor Word, penggabungan revisi eksternal, edit pasal, terima/tolak usulan, terjemahan, dan ganti bahasa dokumen (markup lama disalin dulu sebelum "terima semua"). Tidak pernah dihapus oleh terjemahan/ganti versi.
+  - Panel Tracklog: klik entri → dokumen template: pasal digulir & teks disorot; dokumen Word: plugin sistem baru `onlyoffice-plugin/tracklog-nav` memilih teks di editor (fallback paragraf). Garis putus-putus + panah menunjuk sumber → tujuan.
+
+### Keterbatasan yang diketahui
+- Di editor Word, "sorot" = **seleksi** teks (memberi warna lewat API akan tercatat sebagai perubahan format di dokumen hukum). Editor berada di iframe lintas asal, jadi garis penunjuk hanya mengarah ke area editor, bukan tepat ke kata.
+- Fungsi `Search` / `GetAllParagraphs` pada API plugin bergantung versi Document Server; bila tidak ada, plugin jatuh ke paragraf.
+- Document Server menyimpan berkas setelah editor ditutup (atau force-save), sehingga perubahan di Word baru terhitung "konten" setelah tersimpan — sebelum itu ditahan lewat status *editor belum tersimpan*.
+- Penggabungan markup eksternal yang belum didukung (perubahan format, struktur tabel) tetap masuk `externalUnmerged` untuk digabung manual (lihat #32).
+
+### Data & migrasi
+- Tabel baru `tracklog_entries` dibuat otomatis (`CREATE TABLE IF NOT EXISTS`) saat server mulai; tidak menyentuh tabel lain.
+- Field opsional baru: kontrak `externalBaseline`, `reviewEditorPending`; langkah approval `baseline`, `scope`, `approvedSnapshot`, `carriedOver`. Data lama tetap valid: approval lama tanpa snapshot dianggap perlu ditinjau ulang (aman).
+- Markup yang sudah ada di dokumen sebelum rilis ini disalin ke Tracklog saat panel pertama kali dibuka.
+- Uji: `npx tsx scripts/content-baseline-test.ts`, `scripts/tracklog-test.ts`, `scripts/narrative-compare-test.ts`, `scripts/review-isolation-test.ts`; uji integrasi API (Postgres uji terpisah, dihapus & dibuat ulang): `bash scripts/integration/run-it.sh`.
+
 ## [Unreleased #33] — Aturan sesi review dipasang di server & tampilan (Setujui dikunci bila ada markup)
 
 ### Ringkasan

@@ -346,6 +346,15 @@ export async function mergeExternalMarkup(input: { master: Buffer; baseline: Buf
   }
 }
 
+/** Keterangan singkat paragraf yang tidak selaras (untuk diagnosis): nomor paragraf + potongan teks di titik beda. */
+function describeMismatch(idx: number, sent: string | undefined, got: string): string {
+  const show = (t: string) => JSON.stringify(t).slice(1, -1);
+  if (sent === undefined) return `paragraf tambahan ke-${idx + 1}: «${show(got.slice(0, 60))}»`;
+  let i = 0; while (i < sent.length && i < got.length && sent[i] === got[i]) i++;
+  const from = Math.max(0, i - 20);
+  return `paragraf ke-${idx + 1}, karakter ke-${i + 1}: dikirim «${show(sent.slice(from, i + 25))}» / kembali «${show(got.slice(from, i + 25))}»`;
+}
+
 async function doMerge({ master, baseline, returned }: { master: Buffer; baseline: Buffer; returned: Buffer }): Promise<MergeResult> {
   if ((await plainAcceptedText(baseline)) !== (await plainAcceptedText(master))) unsupported("salinan yang dikirim tidak cocok dengan master");
   const mz = await JSZip.loadAsync(master);
@@ -410,7 +419,7 @@ async function doMerge({ master, baseline, returned }: { master: Buffer; baselin
       at.parentNode!.insertBefore(clone, at.nextSibling);
       lastInserted = clone; stats.paragraphsAdded++;
     } else {
-      unsupported("teks berubah di luar Track Changes, atau paragraf dipecah/digabung");
+      unsupported(`teks berubah di luar Track Changes, atau paragraf dipecah/digabung — ${describeMismatch(s, sentText[s], base)}`);
     }
   }
   if (s !== sentParas.length) unsupported("paragraf dokumen tidak selaras dengan salinan yang dikirim");

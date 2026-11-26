@@ -23078,6 +23078,43 @@ export default function App() {
                         );
                       })()}
 
+                      {(selectedContract.externalUnmerged?.length || 0) > 0 && (() => {
+                        const u = selectedContract.externalUnmerged![selectedContract.externalUnmerged!.length - 1];
+                        return (
+                          <div data-testid="external-unmerged-banner" className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                              <b>Markup eksternal dari {u.by} belum masuk ke dokumen.</b> Penggabungan otomatis gagal: {u.reason}. Perubahannya tetap tercatat di Tracklog dan berkasnya tersimpan utuh.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {can("contract.edit") && (
+                                <button
+                                  onClick={async () => {
+                                    try {
+                                      const r = await fetch(`/api/contracts/${selectedContract.id}/external-unmerged/retry`, { method: "POST" });
+                                      const d = await r.json();
+                                      if (!r.ok || !d.success) { showToast(d.error || "Belum bisa digabung", "warning"); return; }
+                                      showToast("Markup eksternal berhasil digabung ke dokumen", "success");
+                                      setSelectedContract(d.contract);
+                                      setDraftSavedSnapshot(JSON.stringify(d.contract));
+                                      setContracts((prev) => prev.map((c) => (c.id === d.contract.id ? d.contract : c)));
+                                    } catch { showToast("Belum bisa digabung", "warning"); }
+                                  }}
+                                  className="px-3 py-1.5 text-[11px] font-bold rounded-full bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border border-amber-500/40 cursor-pointer"
+                                >
+                                  Coba gabung lagi
+                                </button>
+                              )}
+                              <a
+                                href={`/api/contracts/${selectedContract.id}/external-unmerged/file`}
+                                className="px-3 py-1.5 text-[11px] font-bold rounded-full border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                              >
+                                Unduh berkas eksternal
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {/* Panel Approval Matrix — tampil selama ada ronde approval
                           (aktif ATAU sudah selesai, disimpan untuk audit). Ini
                           yang menjawab "sedang direview siapa, sudah approve

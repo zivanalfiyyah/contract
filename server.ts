@@ -8202,6 +8202,56 @@ async function saveExternalReviewResult(
   return { ok: true };
 }
 
+// Markup eksternal yang gagal digabung otomatis: unduh berkasnya / coba gabung lagi ke master saat ini.
+// Penggabung memvalidasi sendiri (teks "terima semua" master harus = salinan yang dikirim, tampilan Original master
+// tidak berubah, markup internal tidak berkurang) → kalau master sudah diubah isinya sejak itu, ditolak aman.
+app.get("/api/contracts/:id/external-unmerged/file", requireAuth, async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  const entry = (contract.externalUnmerged || []).slice(-1)[0];
+  if (!entry) return res.status(404).json({ error: "Tidak ada berkas eksternal yang belum digabung." });
+  try {
+    const buf = await readStoredDocument(entry.file, uploadDir);
+    res.setHeader("Content-Type", DOCX_MIME);
+    res.setHeader("Content-Disposition", contentDisposition("attachment", `${entry.file.fileName.replace(/\.docx$/i, "")} (eksternal ${entry.by}).docx`));
+    res.send(buf);
+  } catch (err: any) { res.status(err?.status || 500).json({ error: err?.message || "Gagal membaca berkas." }); }
+});
+
+app.post("/api/contracts/:id/external-unmerged/retry", requireAuth, requirePerm("contract.edit"), async (req: AuthedRequest, res) => {
+  const db0 = loadDB();
+  const contract = findOwnedContract(db0, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  const entry = (contract.externalUnmerged || []).slice(-1)[0];
+  const copy = contract.externalReviewCopy;
+  if (!entry || !copy || copy.round !== entry.round) return res.status(400).json({ error: "Tidak ada berkas eksternal ronde ini yang menunggu digabung." });
+  if (contract.status === "ReviewEksternal") return res.status(409).json({ error: "Review eksternal masih berjalan — penggabungan terjadi otomatis saat pihak eksternal menyimpan." });
+  const base = await reviewBaseBuffer(db0, contract);
+  if (!base) return res.status(400).json({ error: "Dokumen utama bukan berkas Word." });
+  const [baselineBuf, returned] = await Promise.all([readStoredDocument(copy.baselineFile, uploadDir), readStoredDocument(entry.file, uploadDir)]);
+  const merged = await mergeExternalMarkup({ master: base.buf, baseline: baselineBuf, returned });
+  if (!merged.ok) return res.status(422).json({ error: `Masih belum bisa digabung: ${merged.reason}` });
+  const safeId = contract.id.replace(/[^\w-]/g, "");
+  const mStored = await storeFile(merged.buf, `contractdoc-${safeId}-${Date.now()}-${Math.round(Math.random() * 1e9)}.docx`, DOCX_MIME);
+  const mergedRef = buildDocumentRef(merged.buf, mStored, base.file.fileName, "docx", entry.by);
+  const db = loadDB();
+  const c = (db.contracts as Contract[]).find((x) => x.id === contract.id);
+  if (!c) return res.status(404).json({ error: "Contract not found" });
+  const versions = uploadedDocumentVersions(db, c);
+  if (currentDocumentVersionNumber(c, versions) !== base.version) return res.status(409).json({ error: "Dokumen baru saja berubah — coba lagi." });
+  pushDocumentVersion(db, req, c, mergedRef, { comment: `Tinjauan eksternal ${entry.by} (Track Changes) — digabung ulang ke master`, basedOnVersion: base.version, editMethod: "review" });
+  c.externalUnmerged = c.externalUnmerged.filter((u) => u.round !== entry.round);
+  if (!c.externalUnmerged.length) c.externalUnmerged = undefined;
+  c.updatedAt = new Date().toISOString();
+  pushAudit(db, req, {
+    contractId: c.id, contractNumber: c.contractNumber, action: "Review Track Changes",
+    details: `${req.user!.name} menggabung ulang markup eksternal ${entry.by} ronde ${entry.round} ke master (${merged.stats.inserted} sisipan, ${merged.stats.deleted} coretan, ${merged.stats.comments} komentar, ${merged.stats.paragraphsAdded} paragraf baru). SHA-256 ${mergedRef.sha256.slice(0, 16)}…`,
+  });
+  saveDB(db);
+  res.json({ success: true, stats: merged.stats, contract: c });
+});
+
 function reviewEditorConfig(oo: ReturnType<typeof onlyOfficeSettings>, contract: Contract, base: { file: StoredDocumentRef; version: number }, who: { id: string; name: string }, keyVariant = "rv", nav?: { configUrl: string; guid: string; options: Record<string, unknown> }) {
   const session = randomUUID();
   const claims = { contractId: contract.id, version: base.version, userId: who.id, tenantId: contract.tenantId, session, reviewer: who.name };

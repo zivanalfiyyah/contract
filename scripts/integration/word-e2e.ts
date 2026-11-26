@@ -148,12 +148,17 @@ ok(gTl.status === 401 || gTl.status === 403, "7  Tracklog tidak bisa diakses tam
 
 // 8. Tamu merevisi Pasal 1 (Track Changes) → digabung ke master; master tetap memuat riwayat internal
 const gName = gcfg.config.editorConfig.user.name;
-const gEdit = await docx(p(r("PERJANJIAN KERJA SAMA LAYANAN")) + p(r("Pasal 1 Pembayaran")) + p(r("Pihak Kedua membayar paling lambat "), del(21, IN_A(gName), "30"), ins(22, IN_A(gName), "45"), r(" hari sejak tagihan diterima.")) + P2("Para pihak wajib menjaga kerahasiaan data dan dokumen.") + P3);
+// ONLYOFFICE kadang menambah spasi saat menyimpan (kasus nyata: isian kosong "Pada hari ini, , kami" jadi 5 spasi) →
+// judul dikembalikan dengan spasi ekstra; ini tidak boleh menggagalkan penggabungan.
+const gEdit = await docx(p(r("PERJANJIAN  KERJA     SAMA LAYANAN")) + p(r("Pasal 1 Pembayaran")) + p(r("Pihak Kedua membayar paling lambat "), del(21, IN_A(gName), "30"), ins(22, IN_A(gName), "45"), r(" hari sejak tagihan diterima.")) + P2("Para pihak wajib menjaga kerahasiaan data dan dokumen.") + P3);
 const cbG = await dsSave(gcfg.config, gEdit);
 ok(cbG.error === 0, "8  callback simpan tamu diterima & digabung", cbG);
 const masterAfter = await legal.call("GET", `/api/contracts/${cid}/review-doc/file?kind=marked`);
 const mi = await inspect(masterAfter.data as Buffer);
-ok(mi.authors.includes(gName), "8  master memuat markup tamu (atas nama Pihak Eksternal)", mi.authors);
+ok(mi.authors.includes(gName), "8  master memuat markup tamu (atas nama Pihak Eksternal) — walau ONLYOFFICE menambah spasi", mi.authors);
+ok(!((await get()).externalUnmerged?.length), "8  tidak ada berkas eksternal yang tertunda digabung");
+const noRetry = await legal.post(`/api/contracts/${cid}/external-unmerged/retry`, {});
+ok(noRetry.status === 400, "8  'Coba gabung lagi' tanpa berkas tertunda → ditolak", noRetry.data);
 const internalNow = await legal.call("GET", `/api/contracts/${cid}/review-doc/file?kind=marked`);
 ok(internalNow.status === 200, "8  pihak internal tetap mengunduh versi bermarkup lengkap");
 const gGate = (await guest.get(`/api/external-review/${tok}/review-session`)).data;

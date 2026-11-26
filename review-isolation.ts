@@ -346,6 +346,22 @@ export async function mergeExternalMarkup(input: { master: Buffer; baseline: Buf
   }
 }
 
+const squashWs = (t: string) => t.replace(/\s+/g, "");
+/**
+ * Petakan posisi (indeks satuan teks) dari paragraf kembalian ke paragraf master yang teksnya hanya beda spasi.
+ * Posisi tepat di karakter non-spasi → karakter yang sama di master; posisi di spasi/akhir → tepat setelah
+ * karakter non-spasi sebelumnya di master.
+ */
+function remapOps(ops: Op[], from: string, to: string): Op[] {
+  const toIdx: number[] = []; // urutan non-spasi ke-k → indeks di master
+  for (let i = 0; i < to.length; i++) if (!/\s/.test(to[i])) toIdx.push(i);
+  const map = (p: number): number => {
+    let k = 0; for (let i = 0; i < p && i < from.length; i++) if (!/\s/.test(from[i])) k++;
+    if (p < from.length && !/\s/.test(from[p])) return toIdx[k];
+    return k === 0 ? 0 : toIdx[k - 1] + 1;
+  };
+  return ops.map((o) => (o.kind === "del" ? { ...o, from: map(o.from), to: Math.max(map(o.from), map(o.to)) } : { ...o, at: map(o.at) })) as Op[];
+}
 /** Keterangan singkat paragraf yang tidak selaras (untuk diagnosis): nomor paragraf + potongan teks di titik beda. */
 function describeMismatch(idx: number, sent: string | undefined, got: string): string {
   const show = (t: string) => JSON.stringify(t).slice(1, -1);
@@ -398,11 +414,15 @@ async function doMerge({ master, baseline, returned }: { master: Buffer; baselin
     const info = infoOfReturned(rp);
     const base = info.baseUnits.join("");
     const markDel = paraMark(rp, "w:del"), markIns = paraMark(rp, "w:ins");
-    const isAligned = s < sentParas.length && sentText[s] === base;
+    // Selaras = teks sama persis, ATAU hanya beda spasi (mis. ONLYOFFICE menambah/menghapus spasi di isian kosong
+    // "Pada hari ini, ___" saat menyimpan). Beda spasi bukan perubahan isi; posisi markup dipetakan ulang ke master.
+    const exact = s < sentParas.length && sentText[s] === base;
+    const isAligned = exact || (s < sentParas.length && squashWs(sentText[s]) === squashWs(base));
     if (isAligned) {
-      const mp = sentParas[s++];
+      const mp = sentParas[s];
+      const sentStr = sentText[s++];
       if (markDel && info.remainingBase > 0) unsupported("paragraf digabung/dipecah oleh pihak eksternal");
-      const ops = extractOps(rp);
+      const ops = exact ? extractOps(rp) : remapOps(extractOps(rp), base, sentStr);
       if (ops.length) applyOps(ctx, mp, ops, stats);
       if (markDel) { ensureParaMark(ctx, mp, "w:del", attrOf(markDel, "author"), attrOf(markDel, "date")); stats.paragraphsRemoved++; }
       lastMaster = mp; lastReturned = rp; lastInserted = null;

@@ -108,6 +108,27 @@ const text = (xml: string) => xml.replace(/<w:delText[^>]*>[^<]*<\/w:delText>/g,
   const sneakyRes = await mergeExternalMarkup({ master: mid, baseline: midCopy, returned: sneakyRet });
   ok(!sneakyRes.ok, "perubahan teks tanpa Track Changes ditolak");
 
+  // 8. Kasus nyata: ONLYOFFICE menambah spasi di isian kosong "Pada hari ini, , kami" (1 spasi → 5 spasi) saat
+  //    menyimpan; eksternal menghapus "dalam " dan mengganti "sebagai" → "sbg" di paragraf yang punya markup internal.
+  const wsMaster = await docx(
+    `<w:p>${r("Pada hari ini, , kami yang bertandatangan di bawah ini:")}</w:p>` +
+    `<w:p>${r("Masing-masing pihak ")}<w:del w:id="41" ${IN}>${dr("sepakat ")}</w:del><w:ins w:id="42" ${IN}>${r("sefakat ")}</w:ins>${r("untuk mengikatkan diri dalam Perjanjian dengan pasal sebagai berikut:")}</w:p>`);
+  const wsCopy = await buildExternalCopy(wsMaster);
+  const wsRet = await docx(
+    `<w:p>${r("Pada hari ini,     , kami yang bertandatangan di bawah ini:")}</w:p>` +
+    `<w:p>${r("Masing-masing pihak sefakat untuk mengikatkan diri ")}<w:del w:id="51" ${EX}>${dr("dalam ")}</w:del>${r("Perjanjian dengan pasal ")}<w:del w:id="52" ${EX}>${dr("sebagai")}</w:del><w:ins w:id="53" ${EX}>${r("sbg")}</w:ins>${r(" berikut:")}</w:p>`);
+  const wsRes = await mergeExternalMarkup({ master: wsMaster, baseline: wsCopy, returned: wsRet });
+  ok(wsRes.ok, "spasi tambahan dari ONLYOFFICE tidak menggagalkan penggabungan" + (wsRes.ok ? "" : ` (${wsRes.reason})`));
+  if (wsRes.ok) {
+    const fin = text(await bodyOf(await acceptAllChanges(wsRes.buf)));
+    ok(fin.includes("Pada hari ini, , kami") && fin.includes("mengikatkan diri Perjanjian dengan pasal sbg berikut:") && fin.includes("pihak sefakat untuk"), "hasil gabung: hapus 'dalam' & ganti 'sbg' masuk di posisi yang benar, spasi master dipertahankan");
+    const wx = await bodyOf(wsRes.buf);
+    ok(/Sari \(Pihak Eksternal\)/.test(wx) && /Budi \(Internal\)/.test(wx), "markup eksternal & internal sama-sama ada di master");
+  }
+  // Beda bukan-spasi tetap ditolak
+  const wsBad = await docx(`<w:p>${r("Pada hari ini, X, kami yang bertandatangan di bawah ini:")}</w:p>` + `<w:p>${r("Masing-masing pihak sefakat untuk mengikatkan diri dalam Perjanjian dengan pasal sebagai berikut:")}</w:p>`);
+  ok(!(await mergeExternalMarkup({ master: wsMaster, baseline: wsCopy, returned: wsBad })).ok, "teks berubah (bukan cuma spasi) tanpa Track Changes tetap ditolak");
+
   console.log(failed ? `\n${failed} uji GAGAL` : "\nSemua uji lulus");
   process.exit(failed ? 1 : 0);
 })();

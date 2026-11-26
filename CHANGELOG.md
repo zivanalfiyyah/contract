@@ -1,5 +1,18 @@
 # Changelog & Panduan Migrasi
 
+## [Unreleased #37] — Penggabungan markup eksternal tahan beda spasi + "Coba gabung lagi"
+
+### Perbaikan
+- Kasus nyata: ONLYOFFICE menambah spasi saat menyimpan (isian kosong "Pada hari ini, , kami" menjadi 5 spasi), sehingga seluruh markup eksternal gagal digabung ("teks berubah di luar Track Changes"). Paragraf yang hanya beda spasi kini dianggap selaras; posisi markup dipetakan ulang ke master dan spasi master dipertahankan. Beda selain spasi tetap ditolak.
+- Alasan gagal-gabung menyebut nomor paragraf & potongan teks yang berbeda.
+
+### Baru
+- Banner di halaman kontrak bila ada markup eksternal yang belum masuk dokumen, dengan tombol **Coba gabung lagi** (`POST /api/contracts/:id/external-unmerged/retry`, butuh `contract.edit`; digabung ke master saat ini dan divalidasi ulang, hasilnya versi dokumen baru) dan **Unduh berkas eksternal** (`GET /api/contracts/:id/external-unmerged/file`).
+- `scripts/diagnose-ext-merge.ts` (hanya baca) untuk mendiagnosis gagal-gabung pada data nyata.
+
+### Uji
+- `review-isolation-test.ts` + kasus spasi nyata; `word-e2e.ts` 48/48; `it-scenarios.mjs` 46/46; `audit-carryover.mjs` 12/12.
+
 ## [Unreleased #36] — Approval internal mandiri (tanpa cakupan pasal)
 
 ### Perubahan

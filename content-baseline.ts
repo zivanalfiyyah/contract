@@ -252,22 +252,22 @@ export function approvalStillValid(approved: ApprovedSnapshot | undefined, scope
 export interface PrevStep { approverId: string; decision: string; scope?: string[]; approvedSnapshot?: ApprovedSnapshot & { at?: string }; decidedAt?: string }
 
 /**
- * Rencana ronde ulang setelah revisi internal. Untuk tiap reviewer di rantai baru:
+ * Rencana ronde ulang setelah revisi internal (approval MANDIRI). Untuk tiap reviewer di rantai baru:
  *  - peminta revisi → wajib review ulang;
- *  - reviewer yang dulu menyetujui & approval-nya masih berlaku → approval dibawa (carry-over);
- *  - lainnya → review ulang.
+ *  - reviewer yang dulu menyetujui → approval TETAP berlaku, apa pun yang berubah (tidak ada cakupan pasal).
+ *    `changed` hanya informasi untuk notifikasi "ada perubahan setelah Anda menyetujui"; reviewer
+ *    bisa menarik approval-nya sendiri bila keberatan;
+ *  - lainnya (baru / belum sempat memutuskan) → review.
  */
-export function planCarryOver(prevSteps: PrevStep[], newApproverIds: string[], current: ContentSnapshot): Map<string, { carry: boolean; reason: string; changed: string[] }> {
+export function planCarryOver(prevSteps: PrevStep[], newApproverIds: string[], current: ContentSnapshot | null): Map<string, { carry: boolean; reason: string; changed: string[] }> {
   const out = new Map<string, { carry: boolean; reason: string; changed: string[] }>();
   for (const id of newApproverIds) {
     const prev = prevSteps.find((s) => s.approverId === id);
     if (!prev) { out.set(id, { carry: false, reason: "reviewer baru di rantai ini", changed: [] }); continue; }
     if (prev.decision === "rejected") { out.set(id, { carry: false, reason: "meminta revisi — wajib meninjau hasil revisinya", changed: [] }); continue; }
     if (prev.decision !== "approved") { out.set(id, { carry: false, reason: "belum pernah menyetujui di ronde sebelumnya", changed: [] }); continue; }
-    const v = approvalStillValid(prev.approvedSnapshot, prev.scope, current);
-    out.set(id, v.valid
-      ? { carry: true, reason: prev.scope?.length ? "bagian dalam cakupan review-nya tidak berubah" : "isi dokumen tidak berubah sejak disetujui", changed: [] }
-      : { carry: false, reason: prev.approvedSnapshot ? "isi dalam cakupan review-nya berubah sejak disetujui" : "approval lama tidak punya snapshot konten (data lama)", changed: v.changed });
+    const changed = prev.approvedSnapshot && current ? approvalStillValid(prev.approvedSnapshot, undefined, current).changed : [];
+    out.set(id, { carry: true, reason: changed.length ? "sudah menyetujui; ada perubahan setelahnya (bisa ditarik sendiri bila keberatan)" : "sudah menyetujui; isi tidak berubah sejak disetujui", changed });
   }
   return out;
 }

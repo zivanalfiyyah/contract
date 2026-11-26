@@ -1,5 +1,18 @@
 # Changelog & Panduan Migrasi
 
+## [Unreleased #36] — Approval internal mandiri (tanpa cakupan pasal)
+
+### Perubahan
+- Ajukan ulang hasil **revisi internal**: reviewer yang sudah menyetujui **tetap disetujui**, apa pun yang berubah. Hanya peminta revisi (dan reviewer yang belum memutuskan / baru) yang meninjau. Contoh: tektok dengan BP selesai & BP setuju → AE minta revisi → dokumen langsung ke AE, tidak balik ke BP.
+- Reviewer yang approval-nya dibawa dan isinya berubah sejak ia setuju mendapat notifikasi "Ada Perubahan Setelah Anda Menyetujui" (cek di Tracklog).
+- Baru: **Tarik approval** (`POST /api/contracts/:id/approval-revoke`, tombol di panel Approval Matrix). Hanya pemilik approval, hanya selama review internal berjalan; langkahnya kembali Menunggu dan giliran kembali ke reviewer pending dengan urutan terkecil. Tercatat di audit.
+- Revisi dari **pihak eksternal**: semua reviewer internal meninjau ulang (perubahan eksternal belum pernah dilihat internal).
+- Dihapus: pemilih "Cakupan review" per reviewer (`ReviewScopePicker`) dan endpoint `GET /review-sections`. Data `scope` lama di langkah approval diabaikan.
+- Tidak berubah: tombol Disetujui tetap berbasis konten per sesi (perubahan isi di tengah giliran tetap memblokir Disetujui).
+
+### Uji
+- `audit-carryover.mjs` ditulis ulang untuk aturan baru (12/12, termasuk kasus BP/AE), `it-scenarios.mjs` 46/46, `word-e2e.ts` 46/46, `content-baseline-test.ts` lulus.
+
 ## [Unreleased #35] — Validasi alur approval: perbaikan hasil audit
 
 ### Perbaikan

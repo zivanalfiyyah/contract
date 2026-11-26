@@ -75,12 +75,9 @@ ok(mk.status === 200 && cid, "1  kontrak Upload Dokumen dibuat", mk.data);
 const get = async () => { const x = (await legal.get(`/api/contracts/${cid}`)).data; return x.contract || x; };
 const steps = (c: any) => (c.approvalSteps || []).map((s: any) => `${s.approverId}:${s.decision}${s.carriedOver ? "(carry)" : ""}`).join(" ");
 
-// 2. Bagian dokumen & pengajuan review internal dengan cakupan
-const secs = (await legal.get(`/api/contracts/${cid}/review-sections`)).data.sections || [];
-const key = (t: string) => secs.find((s: any) => s.title.includes(t))?.key;
-ok(key("Pembayaran") && key("Kerahasiaan") && key("Transportasi"), "2  pasal dokumen Word terbaca sebagai bagian (Pasal 1–3)", secs);
-const sub = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"], scopes: { "usr-manager": [key("Pembayaran")], "usr-rev2": [key("Kerahasiaan")] } });
-ok(sub.data.contract?.status === "OnReview", "2  diajukan ke Review Internal (A: Pasal Pembayaran, B: Pasal Kerahasiaan)", sub.data);
+// 2. Pengajuan review internal (tanpa cakupan pasal — approval mandiri)
+const sub = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"] });
+ok(sub.data.contract?.status === "OnReview", "2  diajukan ke Review Internal (A lalu B)", sub.data);
 
 // 3. A membuka editor tinjau (DS mengambil berkas master), tidak mengubah apa pun → Disetujui
 const cfgA = (await A.get(`/api/contracts/${cid}/review-doc/config`)).data;
@@ -121,8 +118,8 @@ ok(cbO.error === 0, "5  revisi pemilik tersimpan", cbO);
 const tl2 = (await legal.get(`/api/contracts/${cid}/tracklog`)).data.entries || [];
 ok(tl2.some((e: any) => e.after === "data dan dokumen"), "5  setelah markup diterima, riwayat perubahan B tetap ada di Tracklog");
 
-// 6. Ajukan ulang: A (Pasal Pembayaran tidak berubah) tetap berlaku; B wajib review ulang
-const prev = (await legal.get(`/api/contracts/${cid}/review-sections?approverIds=usr-manager,usr-rev2`)).data.carryOver;
+// 6. Ajukan ulang: A sudah setuju → tetap berlaku; B (peminta revisi) wajib review ulang
+const prev = null;
 const re = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"] });
 ok(steps(re.data.contract || {}) === "usr-manager:approved(carry) usr-rev2:pending", "6  pengajuan ulang: approval A tetap berlaku, B ulang", { prev, steps: steps(re.data.contract || {}), err: re.data.error });
 const bGate2 = (await B.get(`/api/contracts/${cid}/review-session`)).data;
@@ -173,7 +170,7 @@ ok(lockTry.error !== 0 && masterStill.authors.includes(gName), "8  simpanan edit
 const gRev = await guest.post(`/api/external-review/${tok}/request-revision`, { name: "Sari", note: "Tenggat 45 hari" });
 ok(gRev.status === 200 && (await get()).status === "Draft", "8  tamu Ajukan Revisi → kembali ke revisi internal", gRev.data);
 
-// 9. Pemilik menerima revisi tamu (Pasal 1) → A (cakupan Pasal 1) wajib ulang, B (Pasal 2) tetap
+// 9. Pemilik menerima revisi tamu (Pasal 1) → revisi eksternal: semua reviewer internal meninjau ulang
 const cfgO2 = (await legal.get(`/api/contracts/${cid}/onlyoffice/config`)).data;
 const rev2 = await docx(p(r("PERJANJIAN KERJA SAMA LAYANAN")) + P1("45") + P2("Para pihak wajib menjaga kerahasiaan data dan dokumen.") + P3);
 await dsSave(cfgO2.config, rev2);
@@ -184,9 +181,10 @@ await dsSave(cfgO3.config, rev2b);
 const tlDirect = (await legal.get(`/api/contracts/${cid}/tracklog`)).data.entries || [];
 ok(tlDirect.some((e: any) => (e.after || "").includes("akomodasi")), "9  edit langsung tanpa Track Changes oleh pemilik tercatat di Tracklog", tlDirect.map((e: any) => `${e.source}:${e.before}->${e.after}`));
 const re2 = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"] });
-ok(steps(re2.data.contract || {}) === "usr-manager:pending usr-rev2:approved(carry)", "9  revisi eksternal di cakupan A → A wajib ulang; B tetap berlaku", steps(re2.data.contract || {}));
-const a2 = await A.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
-ok(a2.data.contract?.status === "ApprovedInternal", "9  A menyetujui → Disetujui Internal", a2.data.contract?.status || a2.data);
+ok(steps(re2.data.contract || {}) === "usr-manager:pending usr-rev2:pending", "9  revisi eksternal → A dan B meninjau ulang", steps(re2.data.contract || {}));
+const a2a = await A.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
+const a2 = await B.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
+ok(a2a.status === 200 && a2.data.contract?.status === "ApprovedInternal", "9  A lalu B menyetujui → Disetujui Internal", a2.data.contract?.status || a2.data);
 
 // 10. Ronde eksternal 2: tamu setuju tanpa mengubah → Review Final → Proses TTD
 const en2 = await legal.post(`/api/contracts/${cid}/external-review/enable`, {});

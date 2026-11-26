@@ -4669,31 +4669,27 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
   let snap: (ContentSnapshot & { documentVersion?: number }) | null = null;
   try { snap = await contentSnapshotOf(db, contract, "internal"); }
   catch (err) { logger.warn({ err, contractId: contract.id }, "Gagal membaca konten saat pengajuan review"); }
-  const validKeys = new Set((snap?.sections || []).map((x) => x.key));
-  // Cakupan review per reviewer (opsional): { [approverId]: [kunci bagian] }. Kosong = seluruh dokumen.
-  const scopesIn: Record<string, unknown> = req.body.scopes && typeof req.body.scopes === "object" ? req.body.scopes : {};
-  // Ajukan ulang hasil revisi: approval reviewer yang cakupannya TIDAK berubah tetap berlaku (tidak diulang).
-  const isResubmission = !isFinalSubmit && !!contract.revisionStage;
+  // Ajukan ulang hasil revisi: approval reviewer yang sudah menyetujui tetap berlaku (approval mandiri, tanpa cakupan pasal).
+  // Approval dibawa hanya pada revisi INTERNAL (peminta revisi mengulang, yang sudah setuju tetap). Revisi dari
+  // pihak EKSTERNAL belum pernah dilihat siapa pun di internal → semua reviewer meninjau ulang.
+  const isResubmission = !isFinalSubmit && contract.revisionStage === "internal";
   const prevRound = isResubmission ? (contract.approvalHistory || []).slice().reverse().find((r) => r.outcome === "rejected" || r.outcome === "approved") : undefined;
   const prevSteps = prevRound?.steps || [];
-  const plan = snap && prevRound ? planCarryOver(prevSteps.map((st) => ({ ...st, approvedSnapshot: st.approvedSnapshot })), approvers.map((u) => u!.id), snap) : null;
+  const plan = prevRound ? planCarryOver(prevSteps.map((st) => ({ ...st, approvedSnapshot: st.approvedSnapshot })), approvers.map((u) => u!.id), snap) : null;
   const now = new Date().toISOString();
   const steps: ContractApprovalStep[] = approvers.map((u, i) => {
     const prev = prevSteps.find((st) => st.approverId === u!.id);
-    const rawScope = Array.isArray(scopesIn[u!.id]) ? (scopesIn[u!.id] as unknown[]) : prev?.scope;
-    const scope = Array.isArray(rawScope) ? rawScope.filter((k): k is string => typeof k === "string" && (validKeys.size === 0 || validKeys.has(k))).slice(0, 200) : undefined;
     const decision = plan?.get(u!.id);
     const base: ContractApprovalStep = {
       id: "aps-" + Date.now() + "-" + i,
       order: i + 1,
       approverId: u!.id, approverName: u!.name, approverRole: u!.role,
       decision: "pending",
-      ...(scope && scope.length ? { scope } : {}),
     };
-    if (decision?.carry && prev?.approvedSnapshot) {
+    if (decision?.carry && prev) {
       return {
-        ...base, decision: "approved", decidedAt: prev.decidedAt, approvedSnapshot: prev.approvedSnapshot,
-        carriedOver: { fromRound: prevRound!.round, approvedAt: prev.decidedAt || prev.approvedSnapshot.at, reason: decision.reason },
+        ...base, decision: "approved", decidedAt: prev.decidedAt, ...(prev.approvedSnapshot ? { approvedSnapshot: prev.approvedSnapshot } : {}),
+        carriedOver: { fromRound: prevRound!.round, approvedAt: prev.decidedAt || prev.approvedSnapshot?.at || "", reason: decision.reason },
         comment: `Approval ronde ${prevRound!.round} tetap berlaku — ${decision.reason}.`,
       };
     }
@@ -4739,15 +4735,15 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
       details: `Persetujuan ${st.approverName} dari ronde ${st.carriedOver!.fromRound} dibawa ke ronde ${contract.approvalRound}: ${st.carriedOver!.reason}.`,
     });
   }
-  for (const [id, d] of plan || []) {
-    if (d.carry) continue;
-    const st = steps.find((x) => x.approverId === id);
-    if (st && prevSteps.some((p) => p.approverId === id && p.decision === "approved")) {
-      pushAudit(db, req, {
-        contractId: contract.id, contractNumber: contract.contractNumber, action: "Approval Perlu Diulang",
-        details: `${st.approverName} perlu meninjau ulang: ${d.reason}${d.changed.length ? ` (${d.changed.length} bagian berubah)` : ""}.`,
-      });
-    }
+  // Approval mandiri: reviewer yang sudah menyetujui tidak ditanya ulang, tapi DIKABARI bila isi dokumen berubah
+  // sejak ia menyetujui — ia bisa menarik approval-nya sendiri (POST /approval-revoke) bila keberatan.
+  const changedFor = steps.filter((st) => st.carriedOver && (plan?.get(st.approverId)?.changed.length || 0) > 0);
+  for (const st of changedFor) {
+    pushNotif(db, tid, {
+      title: "Ada Perubahan Setelah Anda Menyetujui",
+      message: `Kontrak ${contract.contractNumber} direvisi setelah Anda menyetujui. Approval Anda tetap berlaku — cek perubahannya di Tracklog; bila keberatan, tarik approval Anda.`,
+      type: "info", contractId: contract.id, targetUserIds: [st.approverId],
+    });
   }
   pushNotif(db, tid, {
     title: "Kontrak Menunggu Persetujuan",
@@ -4763,6 +4759,14 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
     url: `/?contract=${contract.id}`,
     tag: `approval-${contract.id}`,
   }).catch((err) => logger.warn({ err }, "Push for submit-review failed"));
+  for (const st of changedFor) {
+    sendPushToUser(st.approverId, {
+      title: "Ada Perubahan Setelah Anda Menyetujui",
+      body: `Kontrak ${contract.contractNumber} ("${contract.title}") direvisi. Approval Anda tetap berlaku — cek Tracklog.`,
+      url: `/?contract=${contract.id}`,
+      tag: `approval-${contract.id}`,
+    }).catch((err) => logger.warn({ err }, "Push for carried approval change failed"));
+  }
   if (!firstPending.baseline) await ensureStepBaseline(contract.id);
 
   res.json({ success: true, contract: (loadDB().contracts as Contract[]).find((c) => c.id === contract.id) || contract });
@@ -4992,28 +4996,47 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
 });
 
 
-// Keadaan tombol "Disetujui" untuk user yang login (reviewer internal yang sedang giliran / pengganti / admin).
-// Daftar bagian dokumen (untuk memilih cakupan review per reviewer) + pratinjau approval mana yang tetap
-// berlaku bila diajukan ulang ke reviewer tertentu. Hanya-baca; keputusan final tetap dihitung di submit-review.
-app.get("/api/contracts/:id/review-sections", requireAuth, async (req: AuthedRequest, res) => {
+// Tarik approval (approval mandiri): reviewer yang SUDAH menyetujui di ronde berjalan — termasuk approval yang
+// dibawa dari ronde sebelumnya — boleh menariknya sendiri selama review internal masih berjalan. Langkahnya
+// kembali "Menunggu"; karena review berurutan, giliran kembali ke reviewer pending dengan urutan terkecil.
+app.post("/api/contracts/:id/approval-revoke", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
+  const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
   if (!contract) return res.status(404).json({ error: "Contract not found" });
-  try {
-    const snap = await contentSnapshotOf(db, contract, "internal");
-    const prevRound = contract.revisionStage ? (contract.approvalHistory || []).slice().reverse().find((r) => r.outcome === "rejected" || r.outcome === "approved") : undefined;
-    const ids = String(req.query.approverIds || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 8);
-    const prevSteps = prevRound?.steps || [];
-    const plan = prevRound && ids.length ? planCarryOver(prevSteps, ids, snap) : null;
-    const title = new Map(snap.sections.map((x) => [x.key, x.title]));
-    res.json({
-      sections: snap.sections.map((x) => ({ key: x.key, title: x.title })),
-      previousScopes: Object.fromEntries(prevSteps.filter((st) => st.scope?.length).map((st) => [st.approverId, st.scope])),
-      carryOver: plan ? Object.fromEntries([...plan.entries()].map(([id, v]) => [id, { carry: v.carry, reason: v.reason, changed: v.changed.map((k) => title.get(k) || k) }])) : {},
-    });
-  } catch (err: any) { res.status(500).json({ error: err?.message || "Gagal membaca bagian dokumen." }); }
+  if (!isInternalApprovalStage(contract.status)) {
+    return res.status(400).json({ error: "Approval hanya bisa ditarik selama review internal masih berjalan." });
+  }
+  const steps = contract.approvalSteps || [];
+  const step = steps.find((st) => st.approverId === req.user!.id && st.decision === "approved");
+  if (!step) return res.status(400).json({ error: "Tidak ada approval Anda yang bisa ditarik di ronde ini." });
+  const reason = String(req.body?.reason || "").trim().slice(0, 500);
+  const prevTurn = steps.filter((st) => st.decision === "pending").sort((a, b) => a.order - b.order)[0];
+  const wasCarried = !!step.carriedOver;
+  Object.assign(step, {
+    decision: "pending", decidedAt: undefined, approvedSnapshot: undefined, carriedOver: undefined,
+    baseline: undefined, decidedByDelegateId: undefined, decidedByDelegateName: undefined,
+    comment: reason ? `Approval ditarik: ${reason}` : "Approval ditarik.",
+  });
+  const turn = steps.filter((st) => st.decision === "pending").sort((a, b) => a.order - b.order)[0];
+  if (turn.id === step.id) step.startedAt = new Date().toISOString();
+  contract.updatedAt = new Date().toISOString();
+  pushAudit(db, req, {
+    contractId: contract.id, contractNumber: contract.contractNumber, action: "Tarik Approval",
+    details: `${req.user!.name} menarik approval${wasCarried ? " (yang dibawa dari ronde sebelumnya)" : ""} pada ronde ${contract.approvalRound || 1}${reason ? ` — "${reason}"` : ""}. Giliran review: ${turn.approverName}.`,
+  });
+  pushNotif(db, tid, {
+    title: "Approval Ditarik",
+    message: `${req.user!.name} menarik approval kontrak ${contract.contractNumber}${reason ? `: "${reason}"` : ""}. Giliran review sekarang: ${turn.approverName}.`,
+    type: "warning", contractId: contract.id,
+    targetUserIds: Array.from(new Set([contract.approvalSubmittedById, prevTurn?.approverId, req.user!.id].filter(Boolean) as string[])),
+  });
+  saveDB(db);
+  if (turn.id === step.id) await ensureStepBaseline(contract.id);
+  res.json({ success: true, contract: (loadDB().contracts as Contract[]).find((c) => c.id === contract.id) || contract });
 });
 
+// Keadaan tombol "Disetujui" untuk user yang login (reviewer internal yang sedang giliran / pengganti / admin).
 app.get("/api/contracts/:id/review-session", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
   const contract = findOwnedContract(db, req, req.params.id);

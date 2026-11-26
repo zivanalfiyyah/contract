@@ -28,10 +28,7 @@ const mk = await legal.post("/api/contracts", { title: "IT Review Dinamis", part
     { id: "c3", title: "Transportasi", content: "Pihak A wajib menyediakan layanan transportasi." },
   ], variables: {} });
 const cid = mk.data.contract.id;
-const sec = await legal.get(`/api/contracts/${cid}/review-sections`);
-ok(sec.status === 200 && sec.data.sections.length >= 3, "C  daftar bagian dokumen untuk cakupan reviewer tersedia", sec.data);
-const keyOf = (t) => sec.data.sections.find((s) => s.title.includes(t))?.key;
-const sub = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"], scopes: { "usr-manager": [keyOf("Kerahasiaan")], "usr-rev2": [keyOf("Pembayaran")] } });
+const sub = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"] });
 ok(sub.status === 200 && sub.data.contract.status === "OnReview" && sub.data.contract.approvalSteps.length === 2, "C  diajukan ke 2 reviewer pilihan (tanpa hardcode BP/AE)", sub.data);
 
 // ---------- D: gating berbasis konten ----------
@@ -81,15 +78,30 @@ const put = await legal.put(`/api/contracts/${cid}`, { ...contract, clauses });
 ok(put.status === 200, "C  pembuat dokumen menerapkan revisi (pasal Pembayaran)", put.data);
 const acc = await legal.put(`/api/contracts/${cid}/comments/${rinaSug.data.comment?.id || rinaSug.data.id}`, { status: "accepted" });
 ok(acc.status === 200, "C  usulan reviewer B ditandai diterima", acc.data);
-const prev = await legal.get(`/api/contracts/${cid}/review-sections?approverIds=usr-manager,usr-rev2`);
-ok(prev.data.carryOver?.["usr-manager"]?.carry === true && prev.data.carryOver?.["usr-rev2"]?.carry === false, "C  pratinjau: approval A tetap berlaku, B wajib review ulang", prev.data.carryOver);
 const re = await legal.post(`/api/contracts/${cid}/submit-review`, { approverIds: ["usr-manager", "usr-rev2"] });
 const st = re.data.contract?.approvalSteps || [];
-ok(re.status === 200 && st[0]?.decision === "approved" && st[0]?.carriedOver && st[1]?.decision === "pending", "C  pengajuan ulang: approval A TIDAK di-reset (cakupannya tak berubah), hanya B mengulang", st);
+ok(re.status === 200 && st[0]?.decision === "approved" && st[0]?.carriedOver && st[1]?.decision === "pending", "C  pengajuan ulang: approval A TIDAK di-reset walau isi berubah (approval mandiri), hanya B mengulang", st);
+const notifA = (await mgr.get(`/api/notifications`)).data;
+const notifList = Array.isArray(notifA) ? notifA : (notifA.notifications || []);
+ok(notifList.some((n) => n.contractId === cid && /Perubahan Setelah Anda Menyetujui/.test(n.title)), "C  A dikabari ada perubahan setelah ia menyetujui", notifList.slice(0, 3));
 const sB2 = await rina.get(`/api/contracts/${cid}/review-session`);
 ok(sB2.data.isMyTurn && sB2.data.canApprove === true, "D8 setelah revisi: baseline baru → Disetujui aktif walau markup lama masih ada", sB2.data);
+// Tarik approval: hanya pemilik approval; giliran kembali ke A
+const badRevoke = await rina.post(`/api/contracts/${cid}/approval-revoke`, {});
+ok(badRevoke.status === 400, "C  B tidak bisa menarik approval yang bukan miliknya", badRevoke.data);
+const rv = await mgr.post(`/api/contracts/${cid}/approval-revoke`, { reason: "Mau cek ulang tenggat" });
+const rvSt = rv.data.contract?.approvalSteps || [];
+ok(rv.status === 200 && rvSt[0]?.decision === "pending" && !rvSt[0]?.carriedOver && rv.data.contract.status === "OnReview", "C  A menarik approval → langkah A kembali Menunggu", rvSt);
+const bNotTurn = await rina.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
+ok(bNotTurn.status === 403, "C  setelah A menarik, giliran kembali ke A (B belum bisa memutuskan)", bNotTurn.data);
+const sA = await mgr.get(`/api/contracts/${cid}/review-session`);
+ok(sA.data.isMyTurn && sA.data.canApprove === true, "C  A mendapat sesi baru dengan tombol Disetujui aktif", sA.data);
+const a2 = await mgr.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
+ok(a2.status === 200 && a2.data.contract.status === "OnReview", "C  A menyetujui lagi → lanjut ke B", a2.data.contract?.status);
 const b2 = await rina.post(`/api/contracts/${cid}/approval-decision`, { decision: "approved" });
 ok(b2.status === 200 && b2.data.contract.status === "ApprovedInternal", "C  B menyetujui → Disetujui Internal", b2.data.contract?.status);
+const lateRevoke = await mgr.post(`/api/contracts/${cid}/approval-revoke`, {});
+ok(lateRevoke.status === 400, "C  approval tidak bisa ditarik setelah review internal selesai", lateRevoke.data);
 
 // ---------- I: Tracklog ----------
 const tl = await legal.get(`/api/contracts/${cid}/tracklog`);

@@ -15,7 +15,6 @@ import UploadedDocumentWorkspace, { ReadOnlyDocumentView } from "./UploadedDocum
 import DashboardView from "./DashboardView";
 import ReviewTrackPanel from "./ReviewTrackPanel";
 import { useReviewGate, describeGate } from "./review-gate";
-import ReviewScopePicker from "./ReviewScopePicker";
 import TracklogPanel from "./TracklogPanel";
 import NarrativeCompareModal from "./NarrativeCompareModal";
 import WordLayoutBar from "./WordLayoutBar";
@@ -7306,7 +7305,6 @@ export default function App() {
   const [showApproverPicker, setShowApproverPicker] = useState(false);
   const [approverPickerIds, setApproverPickerIds] = useState<string[]>([]);
   // Cakupan review per reviewer: { [approverId]: [kunci bagian] }. Kosong = seluruh dokumen.
-  const [approverScopes, setApproverScopes] = useState<Record<string, string[]>>({});
   const [isSubmittingReview, setIsSubmittingReview] = useState(false);
   const [isDecidingApproval, setIsDecidingApproval] = useState(false);
   const [approvalDecisionComment, setApprovalDecisionComment] = useState("");
@@ -9737,6 +9735,25 @@ export default function App() {
   // ke monitoring/reminder. Pengganti alur approval + TTD digital.
   // Ajukan kontrak Draft ke approval matrix — buka modal pilih penanggung
   // jawab (1..N, berurutan; lihat modal showApproverPicker), submit di sini.
+  // Approval mandiri: reviewer yang sudah menyetujui bisa menarik approval-nya sendiri selama review internal berjalan.
+  const handleRevokeApproval = async () => {
+    if (!selectedContract) return;
+    const ok = await askConfirm("Approval Anda akan ditarik dan dokumen kembali menunggu review Anda (sesuai urutan reviewer). Lanjutkan?", { title: "Tarik approval", confirmLabel: "Tarik approval", danger: true });
+    if (!ok) return;
+    try {
+      const res = await fetch(`/api/contracts/${selectedContract.id}/approval-revoke`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) { showToast(data.error || "Gagal menarik approval", "warning"); return; }
+      showToast("Approval ditarik", "success");
+      setSelectedContract(data.contract);
+      setDraftSavedSnapshot(JSON.stringify(data.contract));
+      setContracts((prev) => prev.map((c) => (c.id === data.contract.id ? data.contract : c)));
+    } catch {
+      showToast("Gagal menarik approval", "warning");
+    }
+  };
   const handleSubmitForReview = async (reuseChain = false) => {
     if (!selectedContract) return;
     if (!reuseChain && approverPickerIds.length < 1) {
@@ -9748,10 +9765,7 @@ export default function App() {
       const res = await fetch(`/api/contracts/${selectedContract.id}/submit-review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reuseChain ? {} : {
-          approverIds: approverPickerIds,
-          scopes: Object.fromEntries(approverPickerIds.map((id) => [id, approverScopes[id] || []])),
-        }),
+        body: JSON.stringify(reuseChain ? {} : { approverIds: approverPickerIds }),
       });
       const data = await res.json();
       if (data.success) {
@@ -9760,7 +9774,6 @@ export default function App() {
         setDraftSavedSnapshot(JSON.stringify(data.contract));
         setShowApproverPicker(false);
         setApproverPickerIds([]);
-        setApproverScopes({});
         fetchInitialData();
       } else showToast(data.error || "Gagal mengajukan kontrak", "warning");
     } catch {
@@ -23105,8 +23118,15 @@ export default function App() {
                                         tetap berlaku dari ronde {s.carriedOver.fromRound}
                                       </span>
                                     )}
-                                    {s.scope && s.scope.length > 0 && (
-                                      <span className="ml-1 text-[9px] text-slate-500" title={s.scope.map((k) => k.replace(/^[hc]:/, "")).join(", ")}>· cakupan {s.scope.length} bagian</span>
+                                    {s.decision === "approved" && s.approverId === currentUser?.id && isInternalApprovalStage(selectedContract.status) && (
+                                      <button
+                                        data-testid="approval-revoke"
+                                        onClick={() => handleRevokeApproval()}
+                                        title="Tarik approval Anda — dokumen kembali menunggu review Anda"
+                                        className="ml-1 text-[9px] px-1.5 py-0.5 rounded-full text-rose-400 border border-rose-500/30 hover:bg-rose-500/10 cursor-pointer"
+                                      >
+                                        Tarik approval
+                                      </button>
                                     )}
                                     {s.comment && <p className="text-slate-500 italic mt-0.5">"{s.comment}"</p>}
                                   </div>
@@ -26372,14 +26392,6 @@ export default function App() {
                     );
                   })}
                 </div>
-              )}
-              {selectedContract && approverPickerIds.length > 0 && (
-                <ReviewScopePicker
-                  contractId={selectedContract.id}
-                  approvers={approverPickerIds.map((id) => ({ id, name: mentionableUsers.find((x) => x.id === id)?.name || id }))}
-                  scopes={approverScopes}
-                  onChange={setApproverScopes}
-                />
               )}
               <div className="max-h-56 overflow-y-auto bg-slate-900 border border-slate-800 rounded-lg p-1.5 space-y-0.5">
                 {mentionableUsers.filter((mu) => mu.id !== currentUser?.id && canBeApprover(mu.role)).length === 0 && (

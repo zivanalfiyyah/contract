@@ -63,6 +63,11 @@ const { ok, done } = makeChecker();
   // Revisi tidak mengubah konten yang disetujui A (seluruh dokumen) → A dibawa.
   const plan2 = planCarryOver([{ approverId: "A", decision: "approved", approvedSnapshot: aSnap }, { approverId: "B", decision: "rejected" }], ["A", "B"], v1);
   ok(plan2.get("A")!.carry === true, "carry-over: konten sama dengan yang disetujui A → A dibawa");
+  // Approval MANDIRI: A (tanpa cakupan) sudah setuju, revisi untuk B mengubah isi → A TETAP dibawa, tapi ditandai ada perubahan.
+  const plan3 = planCarryOver([{ approverId: "A", decision: "approved", approvedSnapshot: aSnap }, { approverId: "B", decision: "rejected" }, { approverId: "C", decision: "pending" }], ["A", "B", "C", "D"], v2);
+  ok(plan3.get("A")!.carry === true && plan3.get("A")!.changed.length > 0, "mandiri: A dibawa walau isi berubah (changed diisi untuk notifikasi)");
+  ok(!plan3.get("B")!.carry && !plan3.get("C")!.carry && !plan3.get("D")!.carry, "mandiri: peminta revisi / belum memutuskan / reviewer baru tetap review");
+  ok(planCarryOver([{ approverId: "A", decision: "approved", approvedSnapshot: aSnap }], ["A"], null).get("A")!.carry, "mandiri: konten tak terbaca → approval tetap dibawa");
   // Nomor pasal berubah, isi sama → kunci bagian tetap (tidak memakai nomor).
   const renum = await docxSnapshot(await docx(p(r("Pasal 1 Definisi")) + p(r("Definisi.")) + body().replace("Pasal 1 Pembayaran", "Pasal 2 Pembayaran").replace("Pasal 2 Kerahasiaan", "Pasal 3 Kerahasiaan")));
   ok(approvalStillValid(aSnap, scopeA, renum).valid, "pasal berganti nomor (1→2) dengan isi sama tetap dikenali di cakupan");

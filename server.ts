@@ -55,6 +55,7 @@ import {
   type ReviewCommentAnchor as DcsReviewCommentAnchor,
 } from "./dcs/repo.js";
 import { ai, isGeminiConfigured, parseAiJson, aiErrorResponse } from "./ai-client.js";
+import { reserveTranslateSlot, releaseTranslateSlot, confirmTranslateSlot, TRANSLATE_MAX_USES } from "./translate-quota.js";
 import { renderMask, validateMask, suggestDocTypeCode } from "./numbering-utils.js";
 import { DEFAULT_OPERATOR_GROUPS, sanitizeOperatorGroups } from "./operatorDefaults.js";
 import {
@@ -310,6 +311,23 @@ function openReviewCommentIds(db: any, contractId: string, filter: (c: ClauseCom
     .filter((c) => c.contractId === contractId && !c.parentId && !c.resolved && filter(c))
     .map((c) => c.id);
 }
+// PARALLEL REVIEW — deteksi konflik: usulan coret/ganti (kind strike/replace) LAIN pada klausul yang SAMA,
+// oleh REVIEWER BERBEDA, yang rentang anchor-nya tumpang tindih dan belum diputuskan (bukan ditolak). Dua
+// reviewer yang mengusulkan perubahan di bagian yang sama tidak saling menghapus usulan satu sama lain —
+// keduanya tetap tersimpan — tapi sistem menandai & mencegah "Terima" salah satunya diam-diam sampai konflik
+// diselesaikan (lihat PUT /comments/:cid).
+function overlappingMarkupConflicts(
+  db: any, contractId: string, clauseId: string, anchor: { start: number; end: number } | undefined,
+  excludeUserId: string, excludeCommentId?: string,
+): ClauseComment[] {
+  if (!anchor) return [];
+  return ((db.clauseComments as ClauseComment[]) || []).filter((c) =>
+    c.contractId === contractId && c.id !== excludeCommentId && c.clauseId === clauseId
+    && c.userId !== excludeUserId && (c.kind === "strike" || c.kind === "replace")
+    && c.status !== "rejected" && !!c.anchor
+    && c.anchor!.start < anchor.end && anchor.start < c.anchor!.end,
+  );
+}
 // Mulai Review Final Internal setelah pihak eksternal menyetujui. Approver
 // otomatis = approver ronde acc internal TERAKHIR (yang masih aktif), supaya
 // pihak internal yang sama mengonfirmasi versi yang disetujui eksternal.
@@ -444,6 +462,33 @@ function pushNotif(db: any, tid: string, notif: any) {
     id: "not-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
     tenantId: tid, createdAt: new Date().toISOString(), read: false, ...notif,
   });
+}
+
+// ===== REAL-TIME REVIEW EVENTS (SSE) =====
+// PARALLEL REVIEW — poin 4 spesifikasi: perubahan (komentar, keputusan approval, status usulan) terlihat oleh
+// reviewer lain TANPA refresh manual. Disinkronkan PER SIMPANAN (tiap aksi backend yang mengubah data),
+// bukan per-ketikan — co-editing dokumen Word sendiri sudah ditangani ONLYOFFICE. Event disiarkan lewat
+// Server-Sent Events: ringan, satu arah (cukup untuk "ada sesuatu yang berubah, tarik ulang"), dan jalan di
+// atas HTTP biasa (tidak perlu dependensi WebSocket baru). Di memori proses saja (tidak lintas instance) —
+// cukup untuk satu server Node seperti yang dipakai proyek ini; restart server memutus koneksi SSE yang
+// sedang terbuka, klien otomatis menyambung ulang (lihat EventSource bawaan browser).
+type ReviewEventListener = (payload: any) => void;
+const reviewEventListeners = new Map<string, Set<ReviewEventListener>>();
+function subscribeReviewEvents(contractId: string, fn: ReviewEventListener): () => void {
+  let set = reviewEventListeners.get(contractId);
+  if (!set) { set = new Set(); reviewEventListeners.set(contractId, set); }
+  set.add(fn);
+  return () => {
+    set!.delete(fn);
+    if (!set!.size) reviewEventListeners.delete(contractId);
+  };
+}
+/** Siarkan satu peristiwa ke semua klien yang sedang membuka /review-events untuk kontrak ini. */
+function emitReviewEvent(contractId: string, kind: string, extra?: Record<string, unknown>) {
+  const set = reviewEventListeners.get(contractId);
+  if (!set || !set.size) return;
+  const payload = { kind, contractId, at: new Date().toISOString(), ...extra };
+  for (const fn of set) { try { fn(payload); } catch { /* satu listener gagal tidak boleh ganggu yang lain */ } }
 }
 
 // Penerima pengumuman rilis kontrak dipilih PER NAMA (user id), bukan per
@@ -4227,19 +4272,23 @@ app.post("/api/contracts/bulk-reminder", requireAuth, requirePerm("contract.bulk
       continue;
     }
     const penerima = new Set<string>();
-    const langkah = (c.approvalSteps || []).find((s) => s.decision === "pending");
-    if (isInternalApprovalStage(c.status) && langkah) {
-      penerima.add(langkah.approverId);
-      const approver = (db.users as User[]).find((u) => u.id === langkah.approverId && u.tenantId === tid);
-      const pengganti = activeDelegateIdOf(approver);
-      if (pengganti) penerima.add(pengganti);
+    // PARALLEL REVIEW: bisa ada beberapa langkah pending sekaligus — ingatkan SEMUA reviewer yang masih
+    // menunggu, bukan cuma satu "giliran".
+    const langkahPending = (c.approvalSteps || []).filter((s) => s.decision === "pending");
+    if (isInternalApprovalStage(c.status) && langkahPending.length) {
+      for (const langkah of langkahPending) {
+        penerima.add(langkah.approverId);
+        const approver = (db.users as User[]).find((u) => u.id === langkah.approverId && u.tenantId === tid);
+        const pengganti = activeDelegateIdOf(approver);
+        if (pengganti) penerima.add(pengganti);
+      }
     }
     if (c.approvalSubmittedById) penerima.add(c.approvalSubmittedById);
     if (penerima.size === 0) penerima.add(req.user!.id); // minimal pengirimnya sendiri punya jejak
 
     const sisa = Math.ceil((new Date(c.endDate).getTime() - Date.now()) / 86400000);
-    const konteks = isInternalApprovalStage(c.status) && langkah
-      ? `menunggu persetujuan ${langkah.approverName}`
+    const konteks = isInternalApprovalStage(c.status) && langkahPending.length
+      ? `menunggu persetujuan ${langkahPending.map((s) => s.approverName).join(", ")}`
       : Number.isFinite(sisa)
         ? (sisa < 0 ? `sudah lewat masa berlaku ${Math.abs(sisa)} hari` : `berakhir dalam ${sisa} hari`)
         : `berstatus ${c.status}`;
@@ -4526,20 +4575,28 @@ function baselineFrom(snap: ContentSnapshot & { documentVersion?: number }, sess
   return { hash: snap.hash, length: snap.text.length, capturedAt: new Date().toISOString(), documentVersion: snap.documentVersion, session, sections: sectionHashes(snap) };
 }
 
-/** Pastikan langkah yang sedang giliran punya baseline (idempoten). Dipanggil setiap kali giliran berpindah. */
+/** Pastikan SETIAP langkah pending (parallel review: bisa lebih dari satu sekaligus) punya baseline (idempoten).
+ * Dipanggil saat matriks dibuka/diperbarui (submit, revoke) dan dibaca (review-session). */
 async function ensureStepBaseline(contractId: string): Promise<void> {
   try {
     const pre = loadDB();
     const c0 = (pre.contracts as Contract[]).find((c) => c.id === contractId);
-    const step0 = c0 && isInternalApprovalStage(c0.status) ? (c0.approvalSteps || []).find((st) => st.decision === "pending") : undefined;
-    if (!c0 || !step0 || (step0.baseline && step0.baseline.session === internalSessionKey(c0, step0))) return;
+    const missing0 = c0 && isInternalApprovalStage(c0.status)
+      ? (c0.approvalSteps || []).filter((st) => st.decision === "pending" && !(st.baseline && st.baseline.session === internalSessionKey(c0, st)))
+      : [];
+    if (!c0 || !missing0.length) return;
     const snap = await contentSnapshotOf(pre, c0, "internal");
     const db = loadDB();
     const c = (db.contracts as Contract[]).find((x) => x.id === contractId);
-    const step = c ? (c.approvalSteps || []).find((st) => st.id === step0.id && st.decision === "pending") : undefined;
-    if (!c || !step || (step.baseline && step.baseline.session === internalSessionKey(c, step))) return;
-    step.baseline = baselineFrom(snap, internalSessionKey(c, step));
-    saveDB(db);
+    if (!c) return;
+    let changed = false;
+    for (const s0 of missing0) {
+      const step = (c.approvalSteps || []).find((st) => st.id === s0.id && st.decision === "pending");
+      if (!step || (step.baseline && step.baseline.session === internalSessionKey(c, step))) continue;
+      step.baseline = baselineFrom(snap, internalSessionKey(c, step));
+      changed = true;
+    }
+    if (changed) saveDB(db);
   } catch (err) {
     logger.warn({ err, contractId }, "Gagal mengambil baseline konten sesi review internal");
   }
@@ -4610,9 +4667,32 @@ function gatePayload(snap: ContentSnapshot, gate: GateResult, baseline: ReviewBa
   };
 }
 
-/** Keadaan tombol Disetujui untuk reviewer internal yang sedang giliran. */
-async function internalGateFor(db: any, contract: Contract, userId: string) {
-  const step = (contract.approvalSteps || []).find((st) => st.decision === "pending");
+// PARALLEL REVIEW: sejak matriks approval menjadi paralel, boleh ada LEBIH DARI SATU langkah "pending"
+// sekaligus (satu per reviewer yang belum memutuskan) — tidak ada lagi "giliran" tunggal. Fungsi ini mencari
+// langkah pending yang BERHAK diputuskan oleh `userId`: miliknya sendiri lebih diutamakan, lalu delegasi,
+// baru override admin. `explicitStepId` dipakai saat pemanggil (mis. admin yang berhak atas beberapa langkah
+// sekaligus) perlu menunjuk langkah yang mana secara eksplisit.
+function findActiveStepFor(db: any, tid: string, contract: Contract, userId: string, userRole: string, explicitStepId?: string): ContractApprovalStep | undefined {
+  const pending = (contract.approvalSteps || []).filter((st) => st.decision === "pending").sort((a, b) => a.order - b.order);
+  if (!pending.length) return undefined;
+  if (explicitStepId) {
+    const s = pending.find((st) => st.id === explicitStepId);
+    if (!s) return undefined;
+    const entitled = s.approverId === userId || canActAsDelegate(db, tid, s.approverId, userId) || userRole === "admin" || userRole === "super_admin";
+    return entitled ? s : undefined;
+  }
+  const own = pending.find((st) => st.approverId === userId);
+  if (own) return own;
+  const delegated = pending.find((st) => canActAsDelegate(db, tid, st.approverId, userId));
+  if (delegated) return delegated;
+  if (userRole === "admin" || userRole === "super_admin") return pending[0];
+  return undefined;
+}
+
+/** Keadaan tombol Disetujui untuk reviewer internal — SETIAP reviewer yang masih pending dicek independen
+ * (parallel review), bukan hanya satu langkah "giliran". */
+async function internalGateFor(db: any, contract: Contract, userId: string, userRole: string, tid: string, explicitStepId?: string) {
+  const step = findActiveStepFor(db, tid, contract, userId, userRole, explicitStepId);
   if (!step) return null;
   const session = internalSessionKey(contract, step);
   const snap = await contentSnapshotOf(db, contract, "internal");
@@ -4700,14 +4780,17 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
     const last = steps[steps.length - 1];
     Object.assign(last, { decision: "pending", decidedAt: undefined, approvedSnapshot: undefined, carriedOver: undefined, comment: undefined });
   }
-  // Giliran pertama = reviewer pending PERTAMA (yang approval-nya dibawa dilewati). startedAt hanya untuk giliran
-  // ini supaya SLA tiap orang dihitung dari saat bola benar-benar ada di tangannya.
-  const firstPending = steps.find((st) => st.decision === "pending")!;
-  firstPending.startedAt = now;
-  if (snap) firstPending.baseline = { ...baselineFrom(snap, ""), session: "" }; // sesi diisi setelah nomor ronde naik
+  // PARALLEL REVIEW: setiap reviewer yang pending di ronde ini aktif SERENTAK (tidak menunggu giliran) — semuanya
+  // dapat startedAt (dasar SLA masing-masing) dan baseline konten sendiri sejak saat ini.
+  const allPending = steps.filter((st) => st.decision === "pending");
+  const firstPending = allPending[0];
+  for (const st of allPending) {
+    st.startedAt = now;
+    if (snap) st.baseline = { ...baselineFrom(snap, ""), session: "" }; // sesi diisi setelah nomor ronde naik
+  }
   contract.approvalSteps = steps;
   contract.approvalRound = (contract.approvalRound || 0) + 1;
-  if (firstPending.baseline) firstPending.baseline.session = internalSessionKey(contract, firstPending);
+  for (const st of allPending) if (st.baseline) st.baseline.session = internalSessionKey(contract, st);
   contract.approvalSubmittedById = req.user!.id;
   (contract as any).approvalRoundStartedAt = new Date().toISOString();
   contract.approvalSubmittedByName = req.user!.name;
@@ -4747,18 +4830,21 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
   }
   pushNotif(db, tid, {
     title: "Kontrak Menunggu Persetujuan",
-    message: `Kontrak ${contract.contractNumber} diajukan untuk persetujuan — menunggu ${firstPending.approverName}.`,
+    message: `Kontrak ${contract.contractNumber} diajukan untuk persetujuan — menunggu ${allPending.map((s) => s.approverName).join(", ")}.`,
     type: "info", contractId: contract.id,
-    // Review berurutan: hanya reviewer yang sedang giliran (+ pengaju) yang diberi tahu.
-    targetUserIds: Array.from(new Set([firstPending.approverId, req.user!.id])),
+    // PARALLEL REVIEW: semua reviewer yang pending di ronde ini diberi tahu sekaligus (+ pengaju) — tidak ada lagi
+    // konsep "giliran" tunggal.
+    targetUserIds: Array.from(new Set([...allPending.map((s) => s.approverId), req.user!.id])),
   });
   saveDB(db);
-  sendPushToUser(firstPending.approverId, {
-    title: "Menunggu Persetujuan Anda",
-    body: `Kontrak ${contract.contractNumber} ("${contract.title}") menunggu review Anda.`,
-    url: `/?contract=${contract.id}`,
-    tag: `approval-${contract.id}`,
-  }).catch((err) => logger.warn({ err }, "Push for submit-review failed"));
+  for (const st of allPending) {
+    sendPushToUser(st.approverId, {
+      title: "Menunggu Persetujuan Anda",
+      body: `Kontrak ${contract.contractNumber} ("${contract.title}") menunggu review Anda.`,
+      url: `/?contract=${contract.id}`,
+      tag: `approval-${contract.id}`,
+    }).catch((err) => logger.warn({ err }, "Push for submit-review failed"));
+  }
   for (const st of changedFor) {
     sendPushToUser(st.approverId, {
       title: "Ada Perubahan Setelah Anda Menyetujui",
@@ -4767,12 +4853,14 @@ app.post("/api/contracts/:id/submit-review", requireAuth, requirePerm("contract.
       tag: `approval-${contract.id}`,
     }).catch((err) => logger.warn({ err }, "Push for carried approval change failed"));
   }
-  if (!firstPending.baseline) await ensureStepBaseline(contract.id);
+  if (allPending.some((st) => !st.baseline)) await ensureStepBaseline(contract.id);
+  emitReviewEvent(contract.id, "submitted", { by: req.user!.name });
 
   res.json({ success: true, contract: (loadDB().contracts as Contract[]).find((c) => c.id === contract.id) || contract });
 });
 
-// Approve/reject step approval matrix yang sedang giliran approver ybs.
+// Approve/reject langkah approval matrix milik approver ybs — PARALLEL REVIEW: beberapa langkah bisa pending
+// sekaligus, dan keputusan satu reviewer tidak menunggu/mengubah keputusan reviewer lain.
 app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
   const tid = tenantOf(req);
@@ -4802,15 +4890,21 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
   }
 
   const steps = contract.approvalSteps || [];
-  const currentStep = steps.find((s) => s.decision === "pending");
+  // PARALLEL REVIEW: tidak ada lagi "giliran" tunggal — bisa ada beberapa langkah pending sekaligus (satu per
+  // reviewer). `stepId` opsional dipakai bila pemanggil (admin/delegasi) berhak atas lebih dari satu langkah
+  // sekaligus dan perlu menunjuk yang mana; bila tidak dikirim, dipilih langkah milik si pemanggil sendiri dulu.
+  const requestedStepId = typeof req.body.stepId === "string" ? req.body.stepId : undefined;
+  const currentStep = findActiveStepFor(db, tid, contract, req.user!.id, req.user!.role, requestedStepId);
   if (!currentStep) {
-    return res.status(400).json({ error: "Tidak ada langkah persetujuan yang menunggu." });
+    return res.status(400).json(requestedStepId
+      ? { error: "Langkah persetujuan itu tidak ditemukan, sudah diputuskan, atau bukan wewenang Anda." }
+      : { error: "Tidak ada langkah persetujuan yang menunggu dan menjadi wewenang Anda." });
   }
   // Disetujui ditentukan oleh KONTEN, bukan markup: konten sekarang (tampilan final) harus sama persis dengan
   // baseline sesi reviewer ini. Komentar/markup lama/riwayat revisi tidak berpengaruh.
   let approvedSnap: (ContentSnapshot & { documentVersion?: number }) | null = null;
   if (decision === "approved") {
-    const g = await internalGateFor(db, contract, req.user!.id);
+    const g = await internalGateFor(db, contract, req.user!.id, req.user!.role, tid, currentStep.id);
     if (g) {
       approvedSnap = g.snap;
       if (!g.gate.canApprove) {
@@ -4820,9 +4914,9 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
   }
   // Admin OVERRIDE: admin/super_admin boleh memutuskan langkah mana pun atas
   // nama approver yang ditunjuk (mis. approver tak tersedia) — tercatat jelas di
-  // audit & komentar langkah sebagai "override admin". Approver ditunjuk tetap
-  // bisa memutuskan gilirannya sendiri seperti biasa.
-  // Urutan pemeriksaan disengaja: pemilik giliran → pengganti resmi (delegasi)
+  // audit & komentar langkah sebagai "override admin". Approver yang ditunjuk tetap
+  // bisa memutuskan langkahnya sendiri seperti biasa, kapan saja (paralel).
+  // Urutan pemeriksaan disengaja: pemilik langkah → pengganti resmi (delegasi)
   // → override admin. Delegasi didahulukan dari override supaya keputusan
   // tercatat sebagai "pengganti yang ditunjuk", bukan "admin turun tangan" —
   // dua hal yang sangat berbeda saat diaudit.
@@ -4831,7 +4925,7 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
   const isAdminOverride = !isOwnTurn && !isDelegate
     && (req.user!.role === "admin" || req.user!.role === "super_admin");
   if (!isOwnTurn && !isDelegate && !isAdminOverride) {
-    return res.status(403).json({ error: "Bukan giliran Anda menyetujui dokumen ini." });
+    return res.status(403).json({ error: "Langkah persetujuan ini bukan wewenang Anda." });
   }
 
   const overrideNote = isDelegate
@@ -4904,33 +4998,17 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
     return res.json({ success: true, contract });
   }
 
-  // Approved — lanjut ke step berikutnya, atau kalau ini step terakhir, kontrak FullyApproved.
-  const nextStep = steps.find((s) => s.decision === "pending");
-  if (nextStep) {
-    // Jam SLA orang berikutnya baru mulai SEKARANG, bukan sejak dokumen
-    // diajukan — kalau tidak, approver terakhir selalu terlihat terlambat
-    // gara-gara lamanya orang-orang sebelum dia.
-    nextStep.startedAt = new Date().toISOString();
-    // Giliran berikutnya mulai dari konten yang baru saja disetujui → itulah baseline sesinya.
-    if (approvedSnap) nextStep.baseline = baselineFrom(approvedSnap, internalSessionKey(contract, nextStep));
+  // PARALLEL REVIEW: langkah lain yang masih pending (bila ada) SUDAH aktif dan punya baseline sendiri sejak
+  // pengajuan/penarikan — tidak perlu "dioper" giliran lagi di sini. Kontrak baru lanjut status kalau INI
+  // adalah langkah pending TERAKHIR (semua reviewer wajib sudah memutuskan).
+  const stillPending = steps.filter((s) => s.decision === "pending");
+  if (stillPending.length) {
     pushAudit(db, req, {
       contractId: contract.id, contractNumber: contract.contractNumber,
       action: "Setujui Kontrak (Approval Matrix)",
-      details: `${req.user!.name} menyetujui langkah ${currentStep.order} — menunggu ${nextStep.approverName}`,
-    });
-    pushNotif(db, tid, {
-      title: "Menunggu Persetujuan Anda",
-      message: `Kontrak ${contract.contractNumber} (${contract.title}) kini menunggu review ${nextStep.approverName} setelah ${req.user!.name} menyetujui.`,
-      type: "info", contractId: contract.id,
-      targetUserIds: Array.from(new Set([nextStep.approverId, contract.approvalSubmittedById].filter(Boolean) as string[])),
+      details: `${req.user!.name} menyetujui langkahnya (${currentStep.approverName}) — masih menunggu ${stillPending.map((s) => s.approverName).join(", ")} (review paralel, tidak saling tunggu).`,
     });
     saveDB(db);
-    sendPushToUser(nextStep.approverId, {
-      title: "Menunggu Persetujuan Anda",
-      body: `Kontrak ${contract.contractNumber} ("${contract.title}") menunggu review Anda.`,
-      url: `/?contract=${contract.id}`,
-      tag: `approval-${contract.id}`,
-    }).catch((err) => logger.warn({ err }, "Push for next approver failed"));
   } else if (isFinalStage) {
     // Review Final Internal disetujui → benar-benar disetujui DUA pihak.
     archiveRound("approved");
@@ -4992,13 +5070,14 @@ app.post("/api/contracts/:id/approval-decision", requireAuth, async (req: Authed
     }
   }
 
+  emitReviewEvent(contract.id, "approval-decision", { by: req.user!.name, decision, stepId: currentStep.id });
   res.json({ success: true, contract });
 });
 
 
 // Tarik approval (approval mandiri): reviewer yang SUDAH menyetujui di ronde berjalan — termasuk approval yang
 // dibawa dari ronde sebelumnya — boleh menariknya sendiri selama review internal masih berjalan. Langkahnya
-// kembali "Menunggu"; karena review berurutan, giliran kembali ke reviewer pending dengan urutan terkecil.
+// kembali "Menunggu" dan langsung aktif untuk dirinya sendiri (PARALLEL REVIEW — tidak ada giliran bersama).
 app.post("/api/contracts/:id/approval-revoke", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
   const tid = tenantOf(req);
@@ -5011,52 +5090,84 @@ app.post("/api/contracts/:id/approval-revoke", requireAuth, async (req: AuthedRe
   const step = steps.find((st) => st.approverId === req.user!.id && st.decision === "approved");
   if (!step) return res.status(400).json({ error: "Tidak ada approval Anda yang bisa ditarik di ronde ini." });
   const reason = String(req.body?.reason || "").trim().slice(0, 500);
-  const prevTurn = steps.filter((st) => st.decision === "pending").sort((a, b) => a.order - b.order)[0];
   const wasCarried = !!step.carriedOver;
+  // PARALLEL REVIEW: menarik approval membuat langkah ini aktif KEMBALI untuk si penarik sendiri, langsung
+  // (tidak ada "giliran" yang berpindah ke orang lain — reviewer lain yang masih pending tidak terpengaruh).
   Object.assign(step, {
     decision: "pending", decidedAt: undefined, approvedSnapshot: undefined, carriedOver: undefined,
     baseline: undefined, decidedByDelegateId: undefined, decidedByDelegateName: undefined,
+    startedAt: new Date().toISOString(),
     comment: reason ? `Approval ditarik: ${reason}` : "Approval ditarik.",
   });
-  const turn = steps.filter((st) => st.decision === "pending").sort((a, b) => a.order - b.order)[0];
-  if (turn.id === step.id) step.startedAt = new Date().toISOString();
   contract.updatedAt = new Date().toISOString();
+  const stillPending = steps.filter((st) => st.decision === "pending").map((st) => st.approverName);
   pushAudit(db, req, {
     contractId: contract.id, contractNumber: contract.contractNumber, action: "Tarik Approval",
-    details: `${req.user!.name} menarik approval${wasCarried ? " (yang dibawa dari ronde sebelumnya)" : ""} pada ronde ${contract.approvalRound || 1}${reason ? ` — "${reason}"` : ""}. Giliran review: ${turn.approverName}.`,
+    details: `${req.user!.name} menarik approval${wasCarried ? " (yang dibawa dari ronde sebelumnya)" : ""} pada ronde ${contract.approvalRound || 1}${reason ? ` — "${reason}"` : ""}. Masih menunggu: ${stillPending.join(", ")}.`,
   });
   pushNotif(db, tid, {
     title: "Approval Ditarik",
-    message: `${req.user!.name} menarik approval kontrak ${contract.contractNumber}${reason ? `: "${reason}"` : ""}. Giliran review sekarang: ${turn.approverName}.`,
+    message: `${req.user!.name} menarik approval kontrak ${contract.contractNumber}${reason ? `: "${reason}"` : ""}. Masih menunggu: ${stillPending.join(", ")}.`,
     type: "warning", contractId: contract.id,
-    targetUserIds: Array.from(new Set([contract.approvalSubmittedById, prevTurn?.approverId, req.user!.id].filter(Boolean) as string[])),
+    targetUserIds: Array.from(new Set([contract.approvalSubmittedById, req.user!.id].filter(Boolean) as string[])),
   });
   saveDB(db);
-  if (turn.id === step.id) await ensureStepBaseline(contract.id);
+  await ensureStepBaseline(contract.id);
+  emitReviewEvent(contract.id, "approval-revoked", { by: req.user!.name });
   res.json({ success: true, contract: (loadDB().contracts as Contract[]).find((c) => c.id === contract.id) || contract });
 });
 
-// Keadaan tombol "Disetujui" untuk user yang login (reviewer internal yang sedang giliran / pengganti / admin).
+// Keadaan tombol "Disetujui" untuk user yang login — PARALLEL REVIEW: setiap reviewer dicek independen
+// (langkahnya sendiri / sebagai delegasi / override admin), bukan hanya satu "giliran" di seluruh matriks.
+// Stream Server-Sent Events untuk SATU kontrak — dipakai Mode Tinjau supaya reviewer lain (BP/AE dll) melihat
+// komentar/keputusan baru tanpa refresh manual (lihat emitReviewEvent). Siapa pun yang boleh melihat kontrak
+// ini boleh berlangganan (sama dengan aturan baca kontrak, bukan aturan putuskan approval).
+app.get("/api/contracts/:id/review-events", requireAuth, (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive",
+    "X-Accel-Buffering": "no", // nginx: jangan buffer stream ini
+  });
+  res.write(`retry: 3000\n\n`);
+  const send = (payload: any) => { try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { /* koneksi sudah putus */ } };
+  const unsubscribe = subscribeReviewEvents(contract.id, send);
+  // Ping berkala: jaga koneksi tetap hidup lewat proxy/load balancer yang menutup koneksi idle.
+  const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* abaikan */ } }, 25000);
+  req.on("close", () => { clearInterval(ping); unsubscribe(); });
+});
+
 app.get("/api/contracts/:id/review-session", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
+  const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
   if (!contract) return res.status(404).json({ error: "Contract not found" });
   if (!isInternalApprovalStage(contract.status)) return res.json({ active: false });
   await ensureStepBaseline(contract.id);
   const fresh = (loadDB().contracts as Contract[]).find((c) => c.id === contract.id)!;
-  const g = await internalGateFor(loadDB(), fresh, req.user!.id);
+  const explicitStepId = typeof req.query.stepId === "string" ? req.query.stepId : undefined;
+  const g = await internalGateFor(loadDB(), fresh, req.user!.id, req.user!.role, tid, explicitStepId);
   if (!g) return res.json({ active: false });
   const me = [req.user!.id, ...(viewerOf(db, req).actingForIds || [])];
-  res.json({ active: true, isMyTurn: me.includes(g.step.approverId), stepId: g.step.id, session: g.session, ...gatePayload(g.snap, g.gate, g.baseline), editorUnsaved: g.gate.reason === "editor_unsaved" });
+  // Reviewer lain yang juga masih pending di ronde ini — supaya UI bisa menampilkan status paralel semua orang.
+  const others = (fresh.approvalSteps || [])
+    .filter((st) => st.id !== g.step.id)
+    .map((st) => ({ stepId: st.id, approverId: st.approverId, approverName: st.approverName, decision: st.decision, decidedAt: st.decidedAt }));
+  res.json({ active: true, isMyTurn: me.includes(g.step.approverId), stepId: g.step.id, session: g.session, others, ...gatePayload(g.snap, g.gate, g.baseline), editorUnsaved: g.gate.reason === "editor_unsaved" });
 });
 
 // Editor Word melaporkan ada/tidaknya perubahan yang BELUM tersimpan ke server (Document Server baru mengirim
 // berkas setelah editor ditutup). Selama "dirty", server menolak Disetujui; dibersihkan saat berkas diterima.
+// PARALLEL REVIEW: dicatat pada langkah milik reviewer yang sedang login secara spesifik (tiap reviewer punya
+// sesi/baseline sendiri), bukan pada "langkah pending" tunggal.
 app.post("/api/contracts/:id/review-session/activity", requireAuth, (req: AuthedRequest, res) => {
   const db = loadDB();
+  const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
   if (!contract) return res.status(404).json({ error: "Contract not found" });
-  const step = isInternalApprovalStage(contract.status) ? (contract.approvalSteps || []).find((st) => st.decision === "pending") : undefined;
+  const explicitStepId = typeof req.body?.stepId === "string" ? req.body.stepId : undefined;
+  const step = isInternalApprovalStage(contract.status) ? findActiveStepFor(db, tid, contract, req.user!.id, req.user!.role, explicitStepId) : undefined;
   if (!step) return res.json({ recorded: false });
   setEditorPending(db, contract, req.user!.id, internalSessionKey(contract, step), req.body?.dirty !== false);
   saveDB(db);
@@ -7359,6 +7470,7 @@ app.post("/api/onlyoffice/callback/:id", async (req, res) => {
       catch (err) { logger.warn({ err, contractId: contract.id }, "Tracklog: gagal mencatat edit langsung"); }
     }
 
+    let savedVersion = current;
     if (currentVer && (currentVer.working || currentVer.editSession === claims.session)) {
       // Draf kerja: simpan-otomatis menimpa draf yang sama, tidak menumpuk versi. Versi resmi dibuat user lewat "Simpan Versi Baru".
       currentVer.file = file;
@@ -7368,6 +7480,7 @@ app.post("/api/onlyoffice/callback/:id", async (req, res) => {
       currentVer.updatedBy = user.name;
       contract.currentDocument = file;
       contract.updatedAt = currentVer.updatedAt;
+      savedVersion = currentVer.version;
     } else {
       if (current !== claims.version) return fail(`Dokumen sudah diperbarui ke versi ${current} oleh pengguna lain.`);
       const ver = pushDocumentVersion(db, actor, contract, file, {
@@ -7375,8 +7488,13 @@ app.post("/api/onlyoffice/callback/:id", async (req, res) => {
       });
       ver.editSession = claims.session;
       ver.working = true;
+      savedVersion = ver.version;
     }
     saveDB(db);
+    // PARALLEL REVIEW — SSE: beri tahu reviewer lain dokumen baru saja disimpan (bukan isi/konten, cuma sinyal
+    // "tarik ulang"); hanya sampai di sini kalau sha256 BENAR-BENAR berubah (lihat early-return di atas) dan
+    // saveDB() berhasil, jadi tidak ada notifikasi berulang untuk callback DS yang tidak membawa perubahan nyata.
+    emitReviewEvent(contract.id, "document-saved", { by: user.name, version: savedVersion });
     res.json({ error: 0 });
   } catch (err: any) {
     logger.error({ err, contractId: claims.contractId }, "ONLYOFFICE: gagal menyimpan hasil edit");
@@ -7453,6 +7571,41 @@ async function layoutInputsFor(
     if (bytes) digital = { bytes };
   }
   return { letterhead, signatures, digital, signatureOptions: { copies: want.copies ?? st0.copies, meterai: want.meterai ?? st0.meterai } };
+}
+
+// Materialisasi kontrak TEMPLATE (clauses JSON) menjadi berkas .docx & versi dokumen PERTAMA (V.1),
+// dipakai fitur Translate agar kontrak template juga masuk ke alur versioning dokumen (pushDocumentVersion)
+// yang sama dengan kontrak upload — BUKAN sistem versioning baru. Sengaja hanya mengambil irisan minimal dari
+// /convert-to-word (bangun docx dari clauses apa adanya, Bahasa Indonesia, lalu simpan sbg versi) — TANPA
+// menyentuh/mengubah endpoint /convert-to-word itu sendiri (fitur lain yang sudah berjalan, di luar cakupan
+// perubahan ini). Dipanggil hanya saat kontrak BELUM punya versi dokumen (documentSource masih "template").
+async function materializeTemplateAsDocxVersion(
+  db: any, req: AuthedRequest, contract: Contract,
+): Promise<{ file: StoredDocumentRef; version: ContractVersion }> {
+  const policy = clausePolicyMap(db, contract.tenantId);
+  const clauses = [...(contract.clauses || [])].sort((a, b) => a.order - b.order).map((cl) => ({
+    id: cl.id, title: cl.title, content: cl.content,
+    isMandatory: !!policy[cl.id]?.isMandatory, isProtected: !!policy[cl.id]?.isProtected,
+  }));
+  const { letterhead, signatures, signatureOptions, digital } = await layoutInputsFor(db, contract, {});
+  const images = loadClauseImages(clauses.flatMap((c) => [c.content]));
+  let buf = await buildTemplateDocx({
+    title: contract.title,
+    docType: String(contract.docType || "Surat Perjanjian Kerjasama").toUpperCase(),
+    numberLine: `NOMOR: ${contract.contractNumber}`,
+    letterhead, signatures, signatureOptions, digitalSignature: digital, images,
+    opening: preambleComposer ? preambleComposer(db, contract) : "", closing: "", clauses,
+    values: { ...(contract.variables || {}), ...desiredWordValues(db, contract) },
+  });
+  buf = await refreshTailExact(buf);
+  const fileName = cleanFileName(contract.title + ".docx", "dokumen.docx");
+  const key = `contractdoc-${contract.id.replace(/[^\w-]/g, "")}-${Date.now()}-${Math.round(Math.random() * 1e9)}.docx`;
+  const stored = await storeFile(buf, key, DOCX_MIME);
+  const file = buildDocumentRef(buf, stored, fileName.endsWith(".docx") ? fileName : fileName + ".docx", "docx", req.user!.name);
+  const version = pushDocumentVersion(db, req, contract, file, {
+    comment: "Dibuat dari template (dimaterialisasi otomatis utk fitur Translate)", basedOnVersion: 0, editMethod: "converted",
+  });
+  return { file, version };
 }
 
 app.post("/api/contracts/:id/convert-to-word", requireAuth, requirePerm("contract.edit"), async (req: AuthedRequest, res) => {
@@ -8368,12 +8521,86 @@ app.post("/api/onlyoffice/review-callback/:id", async (req, res) => {
     // Tracklog: perubahan baru (dibanding berkas sebelum disimpan) dicatat terpisah dari markup di berkas.
     await recordTracklogFromDocx(db, contract, base.buf, buf, { source: "editor", side: "internal", documentVersion: base.version });
     saveDB(db);
+    // SSE: lihat catatan di /api/onlyoffice/callback/:id — hanya terkirim kalau isi benar-benar berubah
+    // (early-return sha256 sama di atas) dan sudah tersimpan. Tidak membawa isi dokumen/markup.
+    emitReviewEvent(contract.id, "document-saved", { by: claims.reviewer || "Peninjau", version: base.version });
     clearEditorPending(contract.id, "", ...editorUsers);
     res.json({ error: 0 });
   } catch (err: any) {
     logger.error({ err, contractId: claims.contractId }, "ONLYOFFICE: gagal menyimpan hasil tinjauan");
     fail(err?.message || "Gagal menyimpan");
   }
+});
+
+// Viewer READ-ONLY utk VERSI ARSIP (mis. V.1 setelah Translate membuat V.2) — dua mode:
+// "final" = acceptAllChanges (hasil akhir tanpa coretan), "marked" = markup Track Changes ASLI apa
+// adanya, dibaca langsung dari file versi itu sendiri (bukan rekonstruksi dari Tracklog — dua sumber
+// informasi berbeda, lihat catatan di handler /translate). File versi arsip tidak PERNAH ditulis ulang
+// oleh viewer ini (permissions.edit selalu false; callback-nya no-op).
+app.get("/api/contracts/:id/document-versions/:version/view-config", requireAuth, async (req: AuthedRequest, res) => {
+  const oo = onlyOfficeSettings();
+  if (!oo.enabled) return res.json({ enabled: false });
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  const versions = uploadedDocumentVersions(db, contract);
+  const target = versions.find((v) => v.version === Number(req.params.version));
+  if (!target?.file || target.file.format !== "docx") return res.json({ enabled: false });
+  const mode: "final" | "marked" = req.query.mode === "marked" ? "marked" : "final";
+  const claims = { contractId: contract.id, version: target.version, mode, userId: req.user!.id, tenantId: contract.tenantId, session: randomUUID() };
+  const fileUrl = `${oo.appUrl}/api/onlyoffice/version-file/${contract.id}?t=${encodeURIComponent(signLink(oo, { ...claims, kind: "tfile" }, OO_FILE_TTL))}`;
+  const callbackUrl = `${oo.appUrl}/api/onlyoffice/version-callback/${contract.id}?t=${encodeURIComponent(signLink(oo, { ...claims, kind: "tcallback" }, OO_FILE_TTL))}`;
+  // keyVariant unik per versi+mode supaya sesi ONLYOFFICE-nya TERPISAH dari ruang co-editing dokumen aktif
+  // (dan dari viewer versi/mode lain) — tidak akan pernah tergabung/collide satu sama lain.
+  const config = buildEditorConfig(oo, {
+    contractId: contract.id, fileName: target.file.fileName, version: target.version, sha256: target.file.sha256,
+    canEdit: false, keyVariant: `arch-${target.version}-${mode}`, user: { id: req.user!.id, name: req.user!.name }, fileUrl, callbackUrl,
+  });
+  const curNum = currentDocumentVersionNumber(contract, versions);
+  res.json({
+    enabled: true, documentServerUrl: oo.publicUrl, config, mode,
+    versionInfo: {
+      version: target.version, comment: target.comment, updatedAt: target.updatedAt, updatedBy: target.updatedBy,
+      documentLanguage: target.documentLanguage, bilingualLayout: target.bilingualLayout,
+      translatedFromVersion: target.translatedFromVersion, isArchived: target.version !== curNum,
+    },
+  });
+});
+
+app.get("/api/onlyoffice/version-file/:id", async (req, res) => {
+  const oo = onlyOfficeSettings();
+  if (!oo.enabled) return res.status(404).end();
+  const claims = verifyLink(oo, req.query.t, "tfile", req.params.id);
+  if (!claims) return res.status(401).json({ error: "Tautan tidak valid atau kedaluwarsa." });
+  const db = loadDB();
+  const contract = (db.contracts as Contract[]).find((c) => c.id === claims.contractId && c.tenantId === claims.tenantId);
+  if (!contract) return res.status(404).end();
+  const target = uploadedDocumentVersions(db, contract).find((v) => v.version === claims.version);
+  if (!target?.file) return res.status(404).end();
+  try {
+    let buf = await readStoredDocument(target.file, uploadDir);
+    // "final" = Track Changes dianggap diterima utk TAMPILAN ini saja (file versi arsipnya sendiri tidak
+    // pernah ditulis ulang). "marked" = apa adanya — ONLYOFFICE merender w:ins/w:del native dari docx.
+    if (claims.mode !== "marked" && (await hasTrackedChanges(buf))) buf = await acceptAllChanges(buf);
+    res.setHeader("Content-Type", DOCX_MIME);
+    res.setHeader("Content-Length", buf.length);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send(buf);
+  } catch (err) {
+    logger.error({ err, contractId: contract.id }, "ONLYOFFICE: gagal membaca versi arsip");
+    res.status(500).end();
+  }
+});
+
+// Hanya-baca: viewer arsip TIDAK PERNAH menyimpan balik ke versi lama (permissions.edit selalu false di
+// config di atas), tapi DS tetap mengirim callback status 4 (editor ditutup) — balas sukses tanpa
+// melakukan apa pun, apa pun isinya, supaya file arsip terjamin tidak pernah berubah lewat jalur ini.
+app.post("/api/onlyoffice/version-callback/:id", async (req, res) => {
+  const oo = onlyOfficeSettings();
+  if (!oo.enabled) return res.json({ error: 1 });
+  const claims = verifyLink(oo, req.query.t, "tcallback", req.params.id);
+  if (!claims) return res.status(401).json({ error: 1 });
+  res.json({ error: 0 });
 });
 
 async function changeHistoryOf(contract: Contract) {
@@ -9857,6 +10084,13 @@ app.post("/api/contracts/:id/comments", requireAuth, async (req: AuthedRequest, 
   // pihak eksternal, klien harus eksplisit mengirim visibility "eksternal".
   const reqVis = req.body.visibility;
   const visibility: "internal" | "eksternal" = reqVis === "eksternal" ? "eksternal" : "internal";
+  const normAnchor = (anchor && typeof anchor.start === "number" && typeof anchor.end === "number")
+    ? { start: anchor.start, end: anchor.end, quote: String(anchor.quote || "").slice(0, 500) } : undefined;
+  // PARALLEL REVIEW: cek konflik SEBELUM menyimpan (reviewer lain mengusulkan perubahan di rentang yang
+  // sama pada klausul yang sama) — lihat overlappingMarkupConflicts di atas.
+  const conflicts = (markup.kind === "strike" || markup.kind === "replace")
+    ? overlappingMarkupConflicts(db, req.params.id, clauseId, normAnchor, u.id)
+    : [];
   const comment: ClauseComment = {
     id: "cmt-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
     tenantId: tid,
@@ -9872,16 +10106,26 @@ app.post("/api/contracts/:id/comments", requireAuth, async (req: AuthedRequest, 
     mentions: Array.isArray(mentions) ? mentions : [],
     createdAt: new Date().toISOString(),
     parentId: parentId || undefined,
-    ...(anchor && typeof anchor.start === "number" && typeof anchor.end === "number"
-      ? { anchor: { start: anchor.start, end: anchor.end, quote: String(anchor.quote || "").slice(0, 500) } } : {}),
+    ...(normAnchor ? { anchor: normAnchor } : {}),
     kind: markup.kind,
     ...(markup.replacement !== undefined ? { replacement: markup.replacement } : {}),
     ...(markup.docAnchor ? { docAnchor: markup.docAnchor } : {}),
     ...(markup.status ? { status: markup.status } : {}),
+    ...(conflicts.length ? { conflictsWith: conflicts.map((c) => c.id) } : {}),
   };
 
   if (!db.clauseComments) db.clauseComments = [];
   db.clauseComments.unshift(comment);
+  // Tandai juga di sisi yang SUDAH ADA (dua arah), dan beri tahu pembuatnya — supaya ia tahu ada usulan
+  // reviewer lain yang tumpang tindih, bukan diam-diam ada dua usulan berbeda tanpa sepengetahuannya.
+  for (const other of conflicts) {
+    other.conflictsWith = Array.from(new Set([...(other.conflictsWith || []), comment.id]));
+    pushNotif(db, tid, {
+      title: "Usulan Bentrok dengan Reviewer Lain",
+      message: `${u.name} mengusulkan perubahan yang tumpang tindih dengan usulan Anda pada klausul "${clauseTitle || clauseId}" — kontrak "${contract.title}". Keduanya tersimpan; salah satu perlu diselesaikan dulu sebelum diterima.`,
+      type: "warning", contractId: req.params.id, targetUserIds: [other.userId],
+    });
+  }
 
   // Notifikasi ke pengguna yang di-mention (in-app + push browser real-time)
   if (Array.isArray(mentions) && mentions.length > 0) {
@@ -9920,6 +10164,7 @@ app.post("/api/contracts/:id/comments", requireAuth, async (req: AuthedRequest, 
   });
 
   saveDB(db);
+  emitReviewEvent(req.params.id, "comment", { by: u.name, clauseId, conflict: conflicts.length > 0 });
   res.json({ success: true, comment });
 });
 
@@ -9963,6 +10208,22 @@ app.put("/api/contracts/:id/comments/:cid", requireAuth, (req: AuthedRequest, re
       return res.status(403).json({ error: `Usulan diterima/ditolak oleh pembuat dokumen (${parent.approvalSubmittedByName || parent.createdByName || "pengaju"}).` });
     }
     if (comment.kind !== "strike" && comment.kind !== "replace") return res.status(400).json({ error: "Hanya usulan coret/ganti yang punya status." });
+    // PARALLEL REVIEW: TOLAK menerima usulan ini selama masih ada usulan LAIN yang tumpang tindih (reviewer
+    // berbeda) dan belum diputuskan — mencegah "Terima" diam-diam menimpa usulan reviewer lain pada bagian
+    // yang sama. Menolak boleh kapan saja (tidak menimpa apa pun). Legal harus memutuskan konfliknya dulu
+    // (tolak salah satu, atau edit sorotannya supaya tidak lagi tumpang tindih).
+    if (req.body.status === "accepted") {
+      const stillConflicting = (comment.conflictsWith || [])
+        .map((cid) => (db.clauseComments as ClauseComment[]).find((c) => c.id === cid))
+        .filter((c): c is ClauseComment => !!c && c.contractId === comment.contractId && c.status !== "rejected" && c.status !== "accepted");
+      if (stillConflicting.length) {
+        return res.status(409).json({
+          error: `Usulan ini bentrok dengan usulan lain yang masih terbuka (${stillConflicting.map((c) => c.userName).join(", ")}) pada bagian teks yang sama. Selesaikan konfliknya dulu (tolak salah satu) sebelum menerima.`,
+          code: "MARKUP_CONFLICT",
+          conflictsWith: stillConflicting.map((c) => ({ id: c.id, userName: c.userName, text: c.text })),
+        });
+      }
+    }
     const prevStatus = comment.status;
     comment.status = req.body.status;
     comment.resolved = req.body.status !== "pending";
@@ -9992,6 +10253,7 @@ app.put("/api/contracts/:id/comments/:cid", requireAuth, (req: AuthedRequest, re
   }
   comment.updatedAt = new Date().toISOString();
   saveDB(db);
+  emitReviewEvent(req.params.id, "comment-updated", { by: req.user!.name, status: comment.status, resolved: comment.resolved });
   res.json({ success: true, comment });
 });
 
@@ -10477,14 +10739,55 @@ function fixFixedPartyLabels(text: string | undefined, targetLang: "id" | "en"):
 // terjemahan bisa dibuat ulang kapan saja tanpa kehilangan naskah asli, dan
 // arah terjemahan bisa dibalik (kontrak yang aslinya berbahasa Inggris
 // diterjemahkan ke Indonesia).
-app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.edit"), async (req: AuthedRequest, res) => {
+// Batas pemakaian fitur translate PER DOKUMEN — dicek di backend (bukan cuma tombol dimatikan di frontend),
+// jadi tidak bisa dilewati lewat panggilan API langsung. Hanya "Legal" dan Admin yang boleh memakainya —
+// lihat perm contract.translate. Satu kuota yang sama dipakai baik untuk kontrak berbasis klausul/template
+// MAUPUN dokumen upload (.docx) — lihat cabang `isUpload` di bawah — supaya tidak ada dua sistem kuota
+// terpisah untuk dokumen yang sama.
+//
+// Kuota dijaga ATOMIK terhadap request bersamaan lewat pola reservasi (translate-quota.ts): slot
+// direservasi SINKRON (sebelum `await` proses AI dimulai), dikonfirmasi kalau berhasil, dilepas kalau
+// gagal. Lihat komentar di translate-quota.ts untuk penjelasan race condition yang diperbaiki.
+app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.translate"), async (req: AuthedRequest, res) => {
   const db = loadDB();
   const contract = findOwnedContract(db, req, req.params.id);
   if (!contract) return res.status(404).json({ error: "Contract not found" });
-  if (!contract.clauses || contract.clauses.length === 0) {
-    return res.status(400).json({ error: "Kontrak ini belum punya pasal untuk diterjemahkan. Untuk dokumen hasil unggahan, jalankan OCR dulu." });
+  const isTemplate = resolveDocumentSource(contract) === "template";
+  if (isTemplate && (!contract.clauses || contract.clauses.length === 0)) {
+    return res.status(400).json({ error: "Kontrak ini belum punya pasal untuk diterjemahkan." });
   }
+  // Hasil Translate sekarang SELALU menjadi VERSI DOKUMEN BARU (V.2) yang aktif & bisa diedit lewat
+  // ONLYOFFICE — baik utk kontrak Template maupun Upload (satu alur versioning yang sama, lihat
+  // materializeTemplateAsDocxVersion di atas). Ini aman dilakukan HANYA selagi kontrak masih Draft, sama
+  // seperti /convert-to-word & /word-language, supaya tidak mengganti dokumen aktif saat sedang direview/
+  // disetujui (approval/snapshot konten menempel ke versi dokumen yang sedang berjalan).
+  if (contract.status !== "Draft") {
+    return res.status(409).json({ error: "Translate (menghasilkan versi dokumen baru) hanya bisa dilakukan selagi kontrak berstatus Draft, supaya tidak mengganggu proses review/approval yang sedang berjalan." });
+  }
+  // Mode hasil terjemahan — lihat template-docx.ts (DocLanguage/BilingualLayoutMode), dipakai juga oleh
+  // fitur "Bahasa Dokumen Word" yang sudah berjalan. "en" = English Only. "bilingual-side" = dwibahasa
+  // berdampingan (kolom kiri-kanan). "bilingual-stacked" = dwibahasa berurutan (ID lalu EN di bawahnya).
+  const modeParam: "en" | "bilingual-side" | "bilingual-stacked" =
+    req.body?.mode === "bilingual-side" || req.body?.mode === "bilingual-stacked" ? req.body.mode : "en";
+
+  const who = { id: req.user!.id, name: req.user!.name };
+  // Id reservasi: kalau klien mengirim ulang permintaan yang SAMA (retry krn jaringan terputus, dsb) dengan
+  // id yang sama, jangan dihitung sebagai percobaan baru (lihat DUPLICATE_REQUEST di translate-quota.ts).
+  const reservationId = typeof req.body?.reservationId === "string" && req.body.reservationId.trim() ? req.body.reservationId.trim().slice(0, 100) : randomUUID();
+  const reserve = reserveTranslateSlot(contract, who, reservationId);
+  if (!reserve.ok) {
+    saveDB(db); // reserveTranslateSlot bisa membuang reservasi kedaluwarsa (pruneReservations) — simpan perubahan itu
+    if (reserve.reason === "DUPLICATE_REQUEST") {
+      return res.status(409).json({ error: "Permintaan translate ini masih diproses — tunggu sebentar sebelum mencoba lagi.", code: "TRANSLATE_IN_PROGRESS" });
+    }
+    return res.status(429).json({ error: `Fitur translate sudah dipakai ${reserve.used}x untuk dokumen ini (batas maksimal ${TRANSLATE_MAX_USES}x).`, usedCount: reserve.used, maxUses: TRANSLATE_MAX_USES });
+  }
+  // Reservasi tersimpan SEBELUM proses AI (await) dimulai — ini yang menutup celah race condition-nya.
+  saveDB(db);
+
   if (!isGeminiConfigured()) {
+    releaseTranslateSlot(contract, reservationId);
+    saveDB(db);
     return res.status(503).json({ error: "Terjemahan otomatis butuh GEMINI_API_KEY yang aktif. Isi API key di .env lalu coba lagi." });
   }
 
@@ -10492,136 +10795,72 @@ app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.edit
   const from = sourceLang === "en" ? "Bahasa Inggris" : "Bahasa Indonesia";
   const to = sourceLang === "en" ? "Bahasa Indonesia" : "Bahasa Inggris";
 
-  const preambleSource = composeContractPreambleForTranslation(db, contract, sourceLang);
-  const isAddendum = !!contract.amendsContractId;
-  const addendumRecitalSource = isAddendum ? composeAddendumRecitalForTranslation(db, contract, sourceLang) : undefined;
-  const addendumClosingSource = isAddendum ? composeAddendumClosingForTranslation(db, contract) : undefined;
-  const docTypeSource = contract.docType || "Surat Perjanjian Kerjasama";
-  const payload = {
-    title: contract.title,
-    docType: docTypeSource,
-    preamble: preambleSource,
-    clauses: contract.clauses.map((c) => ({ id: c.id, title: c.title, content: c.content })),
-    // Dua field ini HANYA ada kalau kontrak ini Addendum (lihat isAddendum di
-    // atas) — kontrak biasa tidak pernah punya paragraf ini sama sekali,
-    // jadi tidak perlu dikirim/diterjemahkan.
-    ...(addendumRecitalSource ? { addendumRecital: addendumRecitalSource } : {}),
-    ...(addendumClosingSource ? { addendumClosing: addendumClosingSource } : {}),
-  };
-
+  // --- SATU alur docx utk KEDUA jenis dokumen (Template maupun Upload) — tidak ada dua sistem
+  // versioning/translate terpisah. Dokumen sumber (V.1) TIDAK PERNAH ditimpa — `buf` yang diproses di
+  // bawah hanya dipakai utk membangun V.2, tidak pernah ditulis balik ke V.1. Struktur dokumen (tabel,
+  // penomoran, format, header/footer, gambar/tanda tangan) dipertahankan dgn memakai ulang mesin
+  // penerjemah paragraf yang sudah ada & teruji (listTranslatable/applyTranslations/setLanguageMode di
+  // template-docx.ts, dipakai juga fitur "Bahasa Dokumen Word") — bukan membangun ulang parser docx baru.
   try {
-    const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: `Anda adalah Penerjemah Tersumpah (Sworn Translator) spesialis kontrak/perjanjian dari ${from} ke ${to}.
-      Terjemahkan seluruh isi dokumen berikut ke ${to} secara formal dan presisi mengikuti konvensi penulisan kontrak.
-      ATURAN PENTING:
-      - Pertahankan struktur JSON persis: jumlah dan urutan "clauses" harus SAMA, dan "id" tiap pasal disalin apa adanya.
-      - "title" adalah judul dokumen (mis. "Perjanjian Sewa AC & Perawatan Gedung") dan "docType" adalah jenis suratnya
-        (mis. "Surat Perjanjian Kerjasama", "Nota Kesepahaman", "Addendum") — terjemahkan keduanya secara natural dan
-        formal, memakai istilah hukum baku di bahasa tujuan (mis. "Cooperation Agreement Letter", "Memorandum of
-        Understanding"), BUKAN diterjemahkan kata per kata secara kaku.
-      - JANGAN menerjemahkan nama orang, nama perusahaan, nomor dokumen (mis. "GA-VND-2026-0001"), NIK/NPWP, dan nilai
-        angka/mata uang (mis. "45000000" atau "Rp 45.000.000" tetap angka yang sama).
-      - KECUALI tanggal: tanggal yang ditulis sebagai kalimat (mis. "Rabu, 1 Juli 2026") HARUS ikut diterjemahkan/
-        dilokalkan ke format kalimat tanggal yang wajar di bahasa tujuan (mis. "Wednesday, July 1, 2026") — jangan
-        disalin mentah sebagai angka/ISO (mis. JANGAN jadi "2026-07-01"), dan jangan diringkas jadi angka.
-      - Pertahankan token bergaya {{NamaVariabel}} apa adanya, jangan diterjemahkan.
-      - Teks sumber memakai markdown **tebal** (dua bintang) untuk menandai bagian yang harus tetap tebal. WAJIB
-        terjemahkan teks DI DALAM tanda bintang itu ke ${to} (JANGAN dibiarkan tetap berbahasa ${from}), sambil tetap
-        mempertahankan sepasang tanda ** di sekeliling hasil terjemahannya. Ini termasuk label baku seperti "PIHAK
-        PERTAMA"/"PIHAK KEDUA" — label semacam ini WAJIB ikut diterjemahkan juga (mis. "**PIHAK PERTAMA:**" menjadi
-        "**FIRST PARTY:**"), TIDAK BOLEH dibiarkan sama seperti bahasa sumbernya walau ditulis huruf kapital semua.
-      - Kalau field "addendumRecital" dan/atau "addendumClosing" ADA di dokumen sumber (cuma muncul kalau dokumen ini
-        Addendum), terjemahkan juga keduanya dengan aturan yang SAMA persis seperti di atas (nama/nomor/tanggal
-        dipertahankan atau dilokalkan sesuai aturan, ** dipertahankan & isinya diterjemahkan). Kalau field itu TIDAK
-        ADA di dokumen sumber, JANGAN dimunculkan di balasan sama sekali.
-
-      === DOKUMEN SUMBER (JSON) ===
-      ${JSON.stringify(payload)}
-      === AKHIR DOKUMEN ===
-
-      Balas HANYA JSON: { "title": "...", "docType": "...", "preamble": "...", "clauses": [ { "id": "...", "title": "...", "content": "..." } ]${addendumRecitalSource ? ', "addendumRecital": "..."' : ""}${addendumClosingSource ? ', "addendumClosing": "..."' : ""} }`,
-      config: { responseMimeType: "application/json" },
+    let versions = uploadedDocumentVersions(db, contract);
+    let curNum = currentDocumentVersionNumber(contract, versions);
+    let curVer = versions.find((v) => v.version === curNum);
+    // Kontrak Template yang belum pernah dikonversi ke Word: materialisasi dulu jadi versi docx PERTAMA
+    // (V.1), via fungsi yang sama persis dgn /convert-to-word (buildTemplateDocx) — bukan jalur baru.
+    if (isTemplate && (!curVer?.file || curVer.file.format !== "docx")) {
+      const materialized = await materializeTemplateAsDocxVersion(db, req, contract);
+      curVer = materialized.version;
+      curNum = materialized.version.version;
+    }
+    if (!curVer?.file || curVer.file.format !== "docx") throw new Error("Dokumen ini bukan berkas Word (.docx) yang bisa diterjemahkan.");
+    const v1Version = curNum;
+    let buf = await readStoredDocument(curVer.file, uploadDir);
+    // Terjemahkan dari tampilan FINAL V.1 (Track Changes dianggap diterima pada SALINAN kerja ini saja) —
+    // markup & Tracklog ASLI V.1 tidak tersentuh sama sekali krn file V.1 sendiri tidak pernah ditulis ulang.
+    if (await hasTrackedChanges(buf)) buf = await acceptAllChanges(buf);
+    const src = await listTranslatable(buf);
+    if (!src.length) throw new Error("Tidak ada teks yang bisa diterjemahkan di dokumen ini.");
+    const vals = desiredWordValues(db, contract);
+    const translatedParas = await translateParagraphs(src, sourceLang === "en" ? "Bahasa Indonesia" : "English");
+    const bilingualBuf = await applyTranslations(buf, translatedParas, { values: vals });
+    const targetLayout: BilingualLayoutMode = modeParam === "bilingual-stacked" ? "stacked" : "side";
+    const targetDocLang: DocLanguage = modeParam === "en" ? (sourceLang === "en" ? "id" : "en") : "bilingual";
+    const { docx: modeBuf } = await setLanguageMode(bilingualBuf, targetDocLang, targetLayout, {}, vals);
+    const finalBuf = await refreshTailExact(modeBuf);
+    const safeId = contract.id.replace(/[^\w-]/g, "");
+    const stored = await storeFile(finalBuf, `contractdoc-translated-${safeId}-${Date.now()}-${Math.round(Math.random() * 1e9)}.docx`, DOCX_MIME);
+    const file = buildDocumentRef(finalBuf, stored, curVer.file.fileName, "docx", req.user!.name);
+    const modeLabel = { en: "English Only", "bilingual-side": "Dwibahasa Berdampingan", "bilingual-stacked": "Dwibahasa Berurutan" }[modeParam];
+    const ver = pushDocumentVersion(db, req, contract, file, {
+      comment: `Hasil Translate (${modeLabel}, ${from} → ${to}) — Versi ${v1Version} diarsipkan sbg sumber, tidak diubah.`,
+      basedOnVersion: v1Version, editMethod: "translate", forceNew: true,
     });
-    const parsed = parseAiJson(response.text);
-    const targetLang: "id" | "en" = sourceLang === "en" ? "id" : "en";
-    const byId = new Map<string, { title?: string; content?: string }>();
-    for (const c of (parsed.clauses || [])) {
-      if (!c?.id) continue;
-      byId.set(String(c.id), {
-        title: fixFixedPartyLabels(c.title, targetLang),
-        content: fixFixedPartyLabels(c.content, targetLang),
-      });
-    }
-
-    // Jaring pengaman: AI kadang menerjemahkan atau merusak token {{Variabel}}
-    // walau sudah dilarang eksplisit di prompt di atas — kalau ini lolos tak
-    // terdeteksi, klausul aktif bisa tampil dengan variabel yang tidak pernah
-    // tersubstitusi (mis. "{{TanggalMulai}}" berubah jadi "{{StartDate}}").
-    // Bandingkan token sumber vs hasil per pasal; kalau beda, JANGAN pakai
-    // hasil AI untuk pasal itu — pertahankan teks asli & catat sbg peringatan
-    // supaya user tahu pasal mana yang perlu diterjemahkan manual.
-    const TOKEN_RE_CHECK = /\{\{[^{}]+\}\}/g;
-    const tokensOf = (s: string) => new Set(String(s || "").match(TOKEN_RE_CHECK) || []);
-    const sameTokens = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((t) => b.has(t));
-    const warnings: string[] = [];
-
-    contract.clauses = contract.clauses.map((c) => {
-      const t = byId.get(c.id);
-      if (!t) return c;
-      if (!sameTokens(tokensOf(c.content), tokensOf(t.content || ""))) {
-        warnings.push(c.title || "(tanpa judul)");
-        return c;
-      }
-      return { ...c, titleEn: t.title || c.titleEn, contentEn: t.content || c.contentEn };
-    });
-    const fixedPreamble = fixFixedPartyLabels(parsed.preamble, targetLang);
-    if (fixedPreamble && !sameTokens(tokensOf(preambleSource), tokensOf(fixedPreamble))) {
-      warnings.push("Narasi Pembuka");
-    } else {
-      contract.preambleEn = fixedPreamble || contract.preambleEn;
-      contract.preambleEnOriginal = fixedPreamble || contract.preambleEnOriginal;
-    }
-    // Recital & closing Addendum — cuma diproses kalau memang dikirim di
-    // payload (isAddendum true DAN compose-nya menghasilkan sesuatu).
-    if (addendumRecitalSource) {
-      const fixedRecital = fixFixedPartyLabels(parsed.addendumRecital, targetLang);
-      if (fixedRecital && !sameTokens(tokensOf(addendumRecitalSource), tokensOf(fixedRecital))) {
-        warnings.push("Narasi Pembuka Addendum");
-      } else {
-        contract.addendumRecitalEn = fixedRecital || contract.addendumRecitalEn;
-      }
-    }
-    if (addendumClosingSource) {
-      const fixedClosing = fixFixedPartyLabels(parsed.addendumClosing, targetLang);
-      if (fixedClosing && !sameTokens(tokensOf(addendumClosingSource), tokensOf(fixedClosing))) {
-        warnings.push("Kalimat Penutup Addendum");
-      } else {
-        contract.closingParagraphEn = fixedClosing || contract.closingParagraphEn;
-      }
-    }
-    // Judul dokumen & jenis surat (header) — teksnya pendek dan jarang memuat
-    // token {{Variabel}}, jadi cukup dipakai langsung kalau ada hasilnya.
-    contract.titleEn = parsed.title || contract.titleEn;
-    contract.docTypeEn = parsed.docType || contract.docTypeEn;
-    contract.translationWarnings = warnings.length > 0 ? warnings : undefined;
-    contract.sourceLanguage = sourceLang;
-    contract.translationUpdatedAt = new Date().toISOString();
+    // Metadata bahasa PER VERSI (bukan cuma level kontrak) — supaya V.1 lama & versi lain yg sudah
+    // diarsipkan tetap tahu persis bahasa/layout masing-masing (lihat ContractVersion.documentLanguage).
+    ver.documentLanguage = targetDocLang;
+    ver.bilingualLayout = targetLayout;
+    ver.translatedFromVersion = v1Version;
+    contract.documentLanguage = targetDocLang;
+    contract.bilingualLayout = targetLayout;
+    const now = new Date().toISOString();
+    contract.updatedAt = now;
     contract.translationSimulated = false;
-    contract.updatedAt = new Date().toISOString();
-
+    confirmTranslateSlot(contract, reservationId, who, now);
     pushAudit(db, req, {
       contractId: contract.id, contractNumber: contract.contractNumber,
-      action: "Terjemahkan Kontrak",
-      details: `Menerjemahkan ${contract.clauses.length} pasal dari ${from} ke ${to}`,
+      action: "Terjemahkan Kontrak (Versi Baru)",
+      details: `${req.user!.name} menerjemahkan dokumen (${modeLabel}, ${from} → ${to}): Versi ${v1Version} diarsipkan, Versi ${ver.version} jadi versi aktif (pemakaian ke-${contract.translateUsageCount}/${TRANSLATE_MAX_USES}).`,
     });
-    // Tracklog tidak disentuh oleh penerjemahan — hanya ditandai sebagai peristiwa supaya urutan riwayat jelas.
-    tracklogEvent(db, contract, req.user!.name, "translate", `Dokumen diterjemahkan dari ${from} ke ${to}. Riwayat perubahan sebelumnya tetap tersimpan; lokasinya dicari ulang pada teks sumber.`);
+    tracklogEvent(db, contract, req.user!.name, "translate", `Translate (${modeLabel}, ${from} → ${to}): Versi ${v1Version} diarsipkan (Track Changes & Tracklog aslinya tetap tersedia di versi itu), Versi ${ver.version} jadi versi aktif & bisa diedit lebih lanjut.`, ver.version);
     saveDB(db);
-    res.json({ success: true, contract });
+    return res.json({ success: true, contract, version: ver, archivedVersion: v1Version });
   } catch (err) {
-    logger.error({ err }, "Contract translate failed");
-    return aiErrorResponse(res, err, "Gagal menerjemahkan kontrak.");
+    // Kegagalan apa pun (AI, parsing, I/O, dsb) → reservasi DILEPAS, tidak pernah terhitung sebagai
+    // pemakaian, dan V.1 (dokumen sumber) tetap utuh krn belum pernah ditulis balik di titik mana pun di atas.
+    releaseTranslateSlot(contract, reservationId);
+    saveDB(db);
+    logger.error({ err, contractId: contract.id }, "Contract translate (document version) failed");
+    return aiErrorResponse(res, err, (err as any)?.message || "Gagal menerjemahkan dokumen.");
   }
 });
 

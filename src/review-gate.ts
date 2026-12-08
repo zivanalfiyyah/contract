@@ -4,6 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 // ulang saat tombol ditekan (409 CONTENT_CHANGED / EDITOR_UNSAVED), jadi hook ini hanya kemudahan tampilan.
 // Gagal mengambil data TIDAK mengunci tombol — tampilan mengikuti status terakhir yang diketahui.
 
+export interface OtherReviewerStep {
+  stepId: string;
+  approverId: string;
+  approverName: string;
+  decision: "pending" | "approved" | "rejected";
+  decidedAt?: string;
+}
 export interface ReviewGate {
   active: boolean;
   canApprove: boolean;
@@ -11,8 +18,10 @@ export interface ReviewGate {
   message: string | null;
   changedSections: { key: string; title: string }[];
   baselineAt: string | null;
+  /** PARALLEL REVIEW: reviewer lain di ronde yang sama (BP & AE dsb), masing-masing dengan keputusannya sendiri. */
+  others: OtherReviewerStep[];
 }
-const EMPTY: ReviewGate = { active: false, canApprove: true, reason: null, message: null, changedSections: [], baselineAt: null };
+const EMPTY: ReviewGate = { active: false, canApprove: true, reason: null, message: null, changedSections: [], baselineAt: null, others: [] };
 
 export function useReviewGate(url: string | null, refreshKey?: unknown): ReviewGate & { refresh: () => Promise<void> } {
   const [state, setState] = useState<ReviewGate>(EMPTY);
@@ -28,6 +37,7 @@ export function useReviewGate(url: string | null, refreshKey?: unknown): ReviewG
       setState({
         active: !!j.active, canApprove: j.active ? !!j.canApprove : true, reason: j.reason || null, message: j.message || null,
         changedSections: Array.isArray(j.changedSections) ? j.changedSections : [], baselineAt: j.baseline?.capturedAt || null,
+        others: Array.isArray(j.others) ? j.others : [],
       });
     } catch { /* pertahankan status terakhir */ }
   }, [url]);

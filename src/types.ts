@@ -412,6 +412,15 @@ export interface Contract {
   sourceLanguage?: "id" | "en";
   translationUpdatedAt?: string; // kapan terjemahan terakhir dibuat
   translationSimulated?: boolean; // true jika AI tidak aktif & isi terjemahan hanya placeholder
+  // Batas pemakaian fitur translate: MAKSIMAL 2 KALI per dokumen, divalidasi di backend (lihat
+  // /api/contracts/:id/translate di server.ts) — bukan cuma tombol dinonaktifkan di frontend.
+  translateUsageCount?: number;
+  translateUsageLog?: { at: string; byId: string; byName: string }[];
+  // Reservasi slot translate yang SEDANG DIPROSES (belum confirm/release) — lihat translate-quota.ts.
+  // Dipakai supaya dua request translate bersamaan tidak bisa sama-sama lolos batas 2x (race condition).
+  // Entri di sini SELALU sementara: kedaluwarsa otomatis (lihat RESERVATION_TTL_MS) kalau proses mati
+  // di tengah jalan, jadi tidak pernah mengunci slot selamanya.
+  translatePendingReservations?: { id: string; byId: string; byName: string; at: string }[];
   // Judul pasal (atau "Narasi Pembuka") yang GAGAL diterjemahkan otomatis
   // karena token {{Variabel}} berubah/hilang di hasil AI — pasal itu tetap
   // tampil bahasa aslinya (lihat /api/contracts/:id/translate) sampai
@@ -823,7 +832,7 @@ export interface ContractVersion {
   isOriginal?: boolean;
   file?: StoredDocumentRef;
   basedOnVersion?: number;
-  editMethod?: "original" | "docx-inline" | "pdf-overlay" | "pdf-text" | "revision-upload" | "converted" | "pdf-to-docx" | "onlyoffice" | "layout" | "sync" | "review";
+  editMethod?: "original" | "docx-inline" | "pdf-overlay" | "pdf-text" | "revision-upload" | "converted" | "pdf-to-docx" | "onlyoffice" | "layout" | "sync" | "review" | "translate";
   // Id sesi editor ONLYOFFICE yang membuat versi ini; simpanan berikutnya dari sesi yang sama menimpa versi ini.
   editSession?: string;
   // Draf kerja: hasil simpan-otomatis editor yang BELUM dijadikan versi resmi. Tiap simpan otomatis menimpa
@@ -832,6 +841,14 @@ export interface ContractVersion {
   // Berkas yang diunggah user bila `file` hasil konversi (mis. .doc -> .docx
   // agar bisa diedit). Berkas asli ini tetap tersimpan & bisa diunduh.
   sourceFile?: StoredDocumentRef;
+  // Mode bahasa versi INI secara spesifik (bukan level kontrak) — diisi saat versi ini dibuat lewat
+  // Translate atau "Bahasa Dokumen Word", supaya riwayat versi tahu persis bahasa/layout tiap versi,
+  // termasuk versi lama yang sudah diarsipkan (V.1 dst).
+  documentLanguage?: "id" | "bilingual" | "en";
+  bilingualLayout?: "side" | "stacked";
+  // true = versi ini dibuat oleh fitur Translate (menandai V.2 hasil terjemahan secara eksplisit,
+  // terpisah dari sekadar editMethod "translate" yang lebih generik).
+  translatedFromVersion?: number;
 }
 
 export interface AuditTrail {
@@ -1059,6 +1076,11 @@ export interface ClauseComment {
   // (komunikasi user ↔ pihak kedua). Komentar tamu selalu "eksternal".
   // Kosong (data lama) diperlakukan "internal" untuk komentar internal.
   visibility?: "internal" | "eksternal";
+  // PARALLEL REVIEW — deteksi konflik: id usulan coret/ganti LAIN (reviewer berbeda, klausul sama) yang
+  // rentang anchor-nya TUMPANG TINDIH dengan usulan ini, tercatat saat usulan ini dibuat (lihat POST
+  // /comments di server.ts). Dipakai untuk menampilkan peringatan & memblokir "Terima" ganda yang diam-diam
+  // saling menimpa (lihat PUT /comments/:cid) sampai konfliknya diselesaikan (salah satu ditolak/diedit).
+  conflictsWith?: string[];
 }
 
 // Push notification subscription (Web Push API)

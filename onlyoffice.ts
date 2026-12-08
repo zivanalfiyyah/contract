@@ -43,7 +43,7 @@ export function onlyOfficeSettings(env: NodeJS.ProcessEnv = process.env): OnlyOf
 
 // ---- Token tautan (file & callback) ---------------------------------------
 export interface LinkClaims {
-  kind: "file" | "callback" | "plugin" | "rfile" | "rcallback";
+  kind: "file" | "callback" | "plugin" | "rfile" | "rcallback" | "tfile" | "tcallback";
   contractId: string;
   /** Nomor versi berkas yang dibuka. */
   version: number;
@@ -55,6 +55,8 @@ export interface LinkClaims {
   reviewer?: string;
   /** Pemilik (Draft) boleh Terima/Tolak langsung di berkas tinjauan. */
   owner?: boolean;
+  /** Viewer versi arsip (kind "tfile"/"tcallback"): "final" = acceptAllChanges, "marked" = markup asli apa adanya. */
+  mode?: "final" | "marked";
 }
 
 export function signLink(s: OnlyOfficeSettings, claims: LinkClaims, ttlSeconds: number): string {

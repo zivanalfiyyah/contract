@@ -39,6 +39,7 @@ import {
 import DocumentDownloadModal, { buildDocumentDownloadUrl } from "./DocumentDownloadModal";
 import { handlePaste } from "./paste-options";
 import OnlyOfficeEditor from "./OnlyOfficeEditor";
+import ArchivedVersionModal from "./ArchivedVersionModal";
 
 type ToastFn = (message: string, type?: "success" | "info" | "warning") => void;
 type ConfirmFn = (body: string, opts?: { title?: string; confirmLabel?: string; danger?: boolean }) => Promise<boolean>;
@@ -115,6 +116,13 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
   const [showDownloadPicker, setShowDownloadPicker] = useState(false);
   const revisionInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<EditorHandle>(null);
+  // Fitur Translate (Admin/Legal, maks 2x/dokumen, divalidasi backend) — hasilnya SELALU versi baru (V.2)
+  // aktif & bisa diedit; versi sumber (V.1) otomatis diarsipkan, tidak pernah ditimpa.
+  const [translateMode, setTranslateMode] = useState<"en" | "bilingual-side" | "bilingual-stacked">("en");
+  const [translating, setTranslating] = useState(false);
+  const translateReservationRef = useRef<string>("");
+  // Versi arsip yang sedang dibuka di viewer Final View / Show Changes (ArchivedVersionModal).
+  const [archiveViewerVersion, setArchiveViewerVersion] = useState<number | null>(null);
 
   const shownVersion = viewVersion ?? currentVersion;
   const shown = versions.find((v) => v.version === shownVersion);
@@ -194,6 +202,30 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
     const data = await r.json().catch(() => ({}));
     if (!r.ok || !data.success) throw new Error(data.error || "Permintaan gagal");
     return data;
+  };
+
+  // Menerjemahkan versi AKTIF menjadi versi baru (V.2) — versi aktif saat ini otomatis diarsipkan (V.1),
+  // tidak pernah ditimpa, dan tetap bisa dibuka lewat "Versi" (Final View / Show Changes di atas).
+  const handleTranslate = async () => {
+    if (!translateReservationRef.current) {
+      translateReservationRef.current = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `tr-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    setTranslating(true);
+    try {
+      showToast("Menerjemahkan dokumen dengan AI — mohon tunggu…", "info");
+      const data = await postJson(`/api/contracts/${contract.id}/translate`, {
+        mode: translateMode, sourceLanguage: contract.sourceLanguage || "id", reservationId: translateReservationRef.current,
+      });
+      translateReservationRef.current = "";
+      const archived = data.archivedVersion;
+      await afterNewVersion(data);
+      showToast(`Terjemahan selesai — Versi ${archived} diarsipkan, Versi ${data.version.version} jadi versi aktif & bisa diedit.`, "success");
+    } catch (e: any) {
+      translateReservationRef.current = "";
+      showToast(e.message || "Gagal menerjemahkan dokumen", "warning");
+    } finally {
+      setTranslating(false);
+    }
   };
 
   const uploadVersion = async (blob: Blob, fileName: string, editMethod: string, note: string) => {
@@ -428,6 +460,21 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
               <Lock className="w-3.5 h-3.5" /> Download
             </span>
           )}
+          {canEdit && (
+            <div className="flex items-center gap-1">
+              <select value={translateMode} onChange={(e) => setTranslateMode(e.target.value as typeof translateMode)} disabled={translating}
+                className="bg-slate-900 border border-slate-800 rounded-lg text-[11px] text-slate-300 px-1.5 py-1.5 cursor-pointer">
+                <option value="en">English Only</option>
+                <option value="bilingual-side">Dwibahasa — Berdampingan</option>
+                <option value="bilingual-stacked">Dwibahasa — Berurutan</option>
+              </select>
+              <button type="button" disabled={translating} onClick={handleTranslate}
+                title={`Menerjemahkan membuat VERSI BARU (aktif, bisa diedit) — versi saat ini otomatis diarsipkan, tidak ditimpa. Sisa ${Math.max(0, 2 - (contract.translateUsageCount || 0))} dari 2 pemakaian.`}
+                className="px-3 py-1.5 text-[11px] font-bold rounded-lg border bg-slate-900 border-slate-800 text-slate-300 hover:border-indigo-500/50 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-wait">
+                <Type className="w-3.5 h-3.5" /> {translating ? "Menerjemahkan…" : `Terjemahkan (AI) · sisa ${Math.max(0, 2 - (contract.translateUsageCount || 0))}x`}
+              </button>
+            </div>
+          )}
           <div className="relative">
             <button type="button" onClick={() => setShowVersions((v) => !v)} data-testid="versions-toggle"
               className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border flex items-center gap-1.5 cursor-pointer ${showVersions ? "bg-indigo-600 border-indigo-500 text-white" : "bg-slate-900 border-slate-800 text-slate-300"}`}>
@@ -436,15 +483,24 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
             {showVersions && (
               <div className="absolute right-0 top-full mt-1 z-30 w-72 max-h-80 overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-1.5 space-y-1" data-testid="document-versions">
                 {[...versions].reverse().map((v) => (
-                  <button key={v.id} type="button" onClick={() => { setShowVersions(false); selectVersion(v.version); }}
-                    className={`w-full text-left px-2 py-1.5 rounded-lg border cursor-pointer ${v.version === shownVersion ? "border-indigo-500/60 bg-indigo-500/10" : "border-transparent hover:bg-slate-800"}`}>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-slate-200">{v.working ? "Draf kerja (belum disimpan)" : v.isOriginal ? "Original" : `Versi ${v.version}`}</span>
-                      {v.version === currentVersion && !v.working && <span className="text-[9px] font-bold uppercase text-emerald-400">aktif</span>}
-                    </div>
-                    <p className="text-[10px] text-slate-500 truncate">{new Date(v.updatedAt).toLocaleString("id-ID")}{v.updatedBy ? ` · ${v.updatedBy}` : ""}</p>
-                    {v.comment && !v.working && <p className="text-[10px] text-slate-400 italic truncate">"{v.comment}"</p>}
-                  </button>
+                  <div key={v.id}
+                    className={`w-full text-left px-2 py-1.5 rounded-lg border ${v.version === shownVersion ? "border-indigo-500/60 bg-indigo-500/10" : "border-transparent hover:bg-slate-800"}`}>
+                    <button type="button" onClick={() => { setShowVersions(false); selectVersion(v.version); }} className="w-full text-left cursor-pointer">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-slate-200">{v.working ? "Draf kerja (belum disimpan)" : v.isOriginal ? "Original" : `Versi ${v.version}`}</span>
+                        {v.version === currentVersion && !v.working && <span className="text-[9px] font-bold uppercase text-emerald-400">aktif</span>}
+                        {v.version !== currentVersion && v.editMethod === "translate" && <span className="text-[9px] font-bold uppercase text-amber-400">arsip</span>}
+                      </div>
+                      <p className="text-[10px] text-slate-500 truncate">{new Date(v.updatedAt).toLocaleString("id-ID")}{v.updatedBy ? ` · ${v.updatedBy}` : ""}</p>
+                      {v.comment && !v.working && <p className="text-[10px] text-slate-400 italic truncate">"{v.comment}"</p>}
+                    </button>
+                    {v.file?.format === "docx" && v.version !== currentVersion && !v.working && (
+                      <button type="button" onClick={() => { setShowVersions(false); setArchiveViewerVersion(v.version); }}
+                        className="mt-1 text-[10px] font-bold text-indigo-300 hover:text-indigo-200 cursor-pointer">
+                        Buka di ONLYOFFICE (Final View / Show Changes) →
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
@@ -533,6 +589,9 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
           setShowDownloadPicker(false);
         }}
       />
+      {archiveViewerVersion !== null && (
+        <ArchivedVersionModal contractId={contract.id} version={archiveViewerVersion} onClose={() => setArchiveViewerVersion(null)} />
+      )}
     </div>
   );
 }

@@ -41,7 +41,7 @@ const resubmit = (id) => legal.post(`/api/contracts/${id}/submit-review`, {});
   r = await resubmit(c.id);
   ok(steps(r.data.contract) === "usr-manager:approved(carry) usr-rev2:pending", "1b B minta revisi → approval A TETAP, giliran langsung B", steps(r.data.contract));
   const turnA = await A.post(`/api/contracts/${c.id}/approval-decision`, { decision: "approved" });
-  ok(turnA.status === 403, "1c A tidak ditanya lagi (bukan gilirannya)", turnA.data);
+  ok(turnA.status === 400, "1c A tidak ditanya lagi (langkahnya sudah diputuskan/carry, bukan wewenangnya lagi)", turnA.data);
   // Ronde 3: B minta revisi lagi (pasal lain) → A tetap
   const r3 = await reqRevision(B, c.id, "c2", "30", "21");
   await applySuggestion(c.id, r3.sugId, "c2", "30", "21");
@@ -76,7 +76,7 @@ const resubmit = (id) => legal.post(`/api/contracts/${id}/submit-review`, {});
   ok(bs.data.canApprove === false && fin.status === 409, "3b usulan baru di tengah ronde → B tidak bisa Disetujui tanpa meninjaunya", { gate: bs.data, fin: fin.status });
 }
 
-// ---- 4. Tarik approval di tengah giliran B ----
+// ---- 4. Tarik approval, lalu B memutuskan (PARALLEL REVIEW: B tidak menunggu A) ----
 {
   const c = await create("Audit tarik approval");
   await submit(c.id);
@@ -86,10 +86,12 @@ const resubmit = (id) => legal.post(`/api/contracts/${id}/submit-review`, {});
   await resubmit(c.id);
   const t = await A.post(`/api/contracts/${c.id}/approval-revoke`, { reason: "tenggat terlalu pendek" });
   ok(t.status === 200 && steps(t.data.contract) === "usr-manager:pending usr-rev2:pending", "4a A menarik approval yang dibawa → kembali Menunggu", steps(t.data.contract || {}));
+  // PARALLEL REVIEW: langkah B independen dari langkah A — B BISA langsung memutuskan meski A baru menarik
+  // approval-nya dan belum menyetujui lagi (tidak ada "giliran" yang menghalangi).
   const bTry = await B.post(`/api/contracts/${c.id}/approval-decision`, { decision: "approved" });
-  ok(bTry.status === 403, "4b giliran berpindah ke A dulu", bTry.data);
+  ok(bTry.status === 200 && bTry.data.contract.status === "OnReview", "4b B tetap bisa menyetujui tanpa menunggu A (kontrak belum lanjut karena A masih pending)", bTry.data);
   const again = await A.post(`/api/contracts/${c.id}/approval-revoke`, {});
-  ok(again.status === 400, "4c tidak bisa menarik dua kali", again.data);
+  ok(again.status === 400, "4c tidak bisa menarik approval yang belum ada (A belum menyetujui lagi)", again.data);
 }
 
 // ---- 5. Revisi dari EKSTERNAL → semua reviewer internal meninjau ulang ----

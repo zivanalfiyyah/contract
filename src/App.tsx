@@ -7205,12 +7205,20 @@ export default function App() {
     if (!owner) return can("contract.edit");
     return owner === currentUser.id;
   };
+  // PARALLEL REVIEW: bisa ada beberapa langkah pending sekaligus (satu per reviewer, tidak saling tunggu).
+  // currentStep di sini berarti "langkah yang jadi wewenang SAYA" — milik sendiri diutamakan, lalu delegasi,
+  // baru override admin (sama urutannya dengan server: lihat findActiveStepFor di server.ts).
   const approvalTurnOf = (c: Contract | null) => {
     const steps = c?.approvalSteps || [];
-    const currentStep = c && isInternalApprovalStage(c.status) ? steps.find((st) => st.decision === "pending") : undefined;
-    const isMyTurn = !!currentStep && currentStep.approverId === currentUser?.id;
-    const isAdminOverride = !!currentStep && !isMyTurn && (currentUser?.role === "admin" || currentUser?.role === "super_admin");
-    return { steps, currentStep, isMyTurn, isAdminOverride, canDecide: isMyTurn || isAdminOverride };
+    const pending = c && isInternalApprovalStage(c.status) ? steps.filter((st) => st.decision === "pending") : [];
+    const own = pending.find((st) => st.approverId === currentUser?.id);
+    const actingFor: string[] = (currentUser as any)?.actingForIds || [];
+    const delegated = !own ? pending.find((st) => actingFor.includes(st.approverId)) : undefined;
+    const isAdmin = currentUser?.role === "admin" || currentUser?.role === "super_admin";
+    const currentStep = own || delegated || (isAdmin ? pending[0] : undefined);
+    const isMyTurn = !!own;
+    const isAdminOverride = !!currentStep && !own && !delegated && isAdmin;
+    return { steps, pending, currentStep, isMyTurn, isAdminOverride, canDecide: !!currentStep && (isMyTurn || !!delegated || isAdminOverride) };
   };
   const unifiedContractStatusOf = (c: Contract): string =>
     (c as any).unifiedStatus || computeUnifiedContractStatusClient(c);
@@ -8121,6 +8129,54 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveReviewActive, selectedContract?.id]);
 
+  // PARALLEL REVIEW — real-time: lengkapi polling 5 detik di atas dengan Server-Sent Events, supaya komentar
+  // baru & keputusan approval reviewer LAIN (mis. BP menyetujui sementara AE sedang membuka dokumen yang
+  // sama) terlihat hampir seketika, tanpa menunggu putaran poll berikutnya atau refresh manual.
+  useEffect(() => {
+    if (!liveReviewActive || !selectedContract) return;
+    if (typeof EventSource === "undefined") return; // lingkungan tanpa SSE (mis. SSR) — polling di atas tetap jalan
+    const contractId = selectedContract.id;
+    const es = new EventSource(`/api/contracts/${contractId}/review-events`);
+    es.onmessage = async (ev) => {
+      let msg: any = null;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg || msg.contractId !== contractId) return;
+      // Ambil ulang komentar & field status/approval terkini — SSE hanya sinyal "ada perubahan", isinya
+      // tetap ditarik lewat API biasa (lebih sederhana & aman daripada mengirim seluruh state lewat event).
+      try {
+        const [cmtRes, ctrRes] = await Promise.all([
+          fetch(`/api/contracts/${contractId}/comments`),
+          fetch(`/api/contracts/${contractId}`),
+        ]);
+        if (cmtRes.ok) setClauseComments(await cmtRes.json());
+        if (ctrRes.ok) {
+          const fresh: any = await ctrRes.json();
+          // Hanya field status/approval yang digabung (sama seperti sinkronisasi status TTD di atas) — isi
+          // dokumen/editan lokal yang belum tersimpan tidak disentuh sama sekali.
+          setSelectedContract((prev) => (prev && prev.id === contractId
+            ? { ...prev, status: fresh.status, unifiedStatus: fresh.unifiedStatus, approvalSteps: fresh.approvalSteps, approvalHistory: fresh.approvalHistory, approvalRound: fresh.approvalRound, revisionStage: fresh.revisionStage, updatedAt: fresh.updatedAt } as Contract
+            : prev));
+        }
+      } catch { /* koneksi sesaat — SSE akan mengirim event berikutnya atau polling 5 detik menyusul */ }
+      if (msg.by && msg.by !== currentUser?.name) {
+        const label = msg.kind === "approval-decision" ? `${msg.by} ${msg.decision === "approved" ? "menyetujui" : "meminta revisi"} dokumen ini.`
+          : msg.kind === "approval-revoked" ? `${msg.by} menarik approval-nya.`
+          : msg.kind === "comment" ? `${msg.by} menambahkan komentar${msg.conflict ? " — bentrok dengan usulan lain" : ""}.`
+          : msg.kind === "comment-updated" ? `${msg.by} memperbarui status sebuah usulan.`
+          : msg.kind === "submitted" ? `${msg.by} mengajukan ulang dokumen ini.`
+          // Dokumen baru saja disimpan reviewer lain. Hanya notifikasi + tarik ulang status/komentar (sudah
+          // terjadi di atas) — TIDAK memaksa muat ulang editor Word yang mungkin sedang dibuka reviewer ini
+          // sendiri (yang bisa menghilangkan perubahan lokalnya yang belum tersimpan).
+          : msg.kind === "document-saved" ? `${msg.by} baru saja menyimpan perubahan pada dokumen ini.`
+          : null;
+        if (label) showToast(label, msg.kind === "comment" && msg.conflict ? "warning" : "info");
+      }
+    };
+    es.onerror = () => { /* EventSource browser akan menyambung ulang sendiri; polling 5 detik tetap berjalan sebagai cadangan */ };
+    return () => es.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveReviewActive, selectedContract?.id]);
+
   // Sinkron status Proses TTD ↔ Dokumen Kembali (dan Arsip → Distribusi →
   // Aktif, yang digerakkan orang lain saat membuka notifikasi). Pengiriman & penerimaan
   // dokumen fisik dicatat Legal di Detail Pekerjaan Legal; halaman detail
@@ -8484,7 +8540,7 @@ export default function App() {
     }
   };
 
-  const putMarkupStatus = async (cmt: ClauseComment, status: "accepted" | "rejected") => {
+  const putMarkupStatus = async (cmt: ClauseComment, status: "accepted" | "rejected" | "pending") => {
     if (!selectedContract) return false;
     const res = await fetch(`/api/contracts/${selectedContract.id}/comments/${cmt.id}`, {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }),
@@ -8496,21 +8552,37 @@ export default function App() {
   };
 
   // Terima usulan: terapkan ke berkas .docx sebagai VERSI BARU, lalu tandai diterima.
+  // PARALLEL REVIEW: status "accepted" dicek/dicatat server LEBIH DULU (bisa ditolak 409 MARKUP_CONFLICT
+  // bila usulan ini masih bentrok dengan usulan reviewer lain yang belum diputuskan) — baru KEMUDIAN
+  // perubahan diterapkan ke berkas. Dengan begitu, usulan yang masih bentrok tidak pernah diam-diam
+  // diterapkan ke dokumen duluan sebelum konfliknya diperiksa.
   const handleAcceptMarkup = async (cmt: ClauseComment) => {
     if (!selectedContract || !cmt.docAnchor || !cmt.anchor) return;
     setMarginBusy(true);
     try {
+      const res = await fetch(`/api/contracts/${selectedContract.id}/comments/${cmt.id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "accepted" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast(data.error || "Gagal menyimpan status usulan", "warning"); return; }
+      setClauseComments((prev) => prev.map((c) => (c.id === cmt.id ? { ...c, ...data.comment } : c)));
       const note = cmt.kind === "replace"
         ? `Terima usulan ${cmt.userName}: "${cmt.anchor.quote}" → "${cmt.replacement || ""}"`
         : `Terima usulan hapus dari ${cmt.userName}: "${cmt.anchor.quote}"`;
-      const r = await acceptDocxMarkup(selectedContract.id, {
-        paraIndex: cmt.docAnchor.paraIndex, quote: cmt.anchor.quote, start: cmt.anchor.start,
-        replacement: cmt.kind === "replace" ? (cmt.replacement || "") : "",
-      }, note.slice(0, 480));
-      setDocReloadKey((k) => k + 1);
-      const saved = await putMarkupStatus(cmt, "accepted");
-      fetchInitialData();
-      showToast(saved ? `Usulan diterima — tersimpan sebagai Versi ${r.version}.` : `Dokumen sudah diperbarui (Versi ${r.version}), tetapi status usulan gagal disimpan.`, saved ? "success" : "warning");
+      try {
+        const r = await acceptDocxMarkup(selectedContract.id, {
+          paraIndex: cmt.docAnchor.paraIndex, quote: cmt.anchor.quote, start: cmt.anchor.start,
+          replacement: cmt.kind === "replace" ? (cmt.replacement || "") : "",
+        }, note.slice(0, 480));
+        setDocReloadKey((k) => k + 1);
+        fetchInitialData();
+        showToast(`Usulan diterima — tersimpan sebagai Versi ${r.version}.`, "success");
+      } catch (docErr: any) {
+        // Status sudah terlanjur "accepted" tapi berkas GAGAL diterapkan — kembalikan ke "pending" supaya
+        // tidak ada catatan "diterima" yang isinya sebenarnya belum pernah benar-benar diterapkan.
+        await putMarkupStatus(cmt, "pending");
+        showToast(docErr?.message || "Gagal menerapkan usulan ke berkas — status dikembalikan ke Menunggu.", "warning");
+      }
     } catch (e: any) {
       showToast(e?.message || "Gagal menerapkan usulan", "warning");
     } finally {
@@ -8619,13 +8691,20 @@ export default function App() {
 
     setMarginBusy(true);
     try {
+      // PARALLEL REVIEW: cek/catat "accepted" di server LEBIH DULU — bisa ditolak 409 MARKUP_CONFLICT bila
+      // usulan ini masih bentrok dengan usulan reviewer lain yang belum diputuskan — baru KEMUDIAN isi
+      // pasal benar-benar diubah. Begitu usulan yang bentrok tidak pernah diam-diam diterapkan duluan.
+      const marked = await putMarkupStatus(cmt, "accepted");
+      if (!marked) return; // galat (termasuk konflik) sudah ditampilkan oleh putMarkupStatus
       const note = cmt.kind === "replace"
         ? `Terima usulan ${cmt.userName}: "${quote}" → "${cmt.replacement || ""}"`
         : `Terima usulan hapus dari ${cmt.userName}: "${quote}"`;
       const saved = await handleUpdateContractDraft(note.slice(0, 480), updated!);
-      if (!saved) return; // galat sudah ditampilkan oleh handleUpdateContractDraft
-      const marked = await putMarkupStatus(cmt, "accepted");
-      if (!marked) showToast("Dokumen sudah diperbarui, tetapi status usulan gagal disimpan.", "warning");
+      if (!saved) {
+        // Status sudah terlanjur "accepted" tapi isi pasal GAGAL diubah — kembalikan ke "pending".
+        await putMarkupStatus(cmt, "pending");
+        showToast("Gagal menerapkan usulan ke pasal — status dikembalikan ke Menunggu.", "warning");
+      }
     } finally {
       setMarginBusy(false);
     }
@@ -14105,10 +14184,9 @@ export default function App() {
   // approver harus menyisir Monitoring satu per satu untuk tahu mana yang
   // giliran dia — padahal seluruh sistem ini berporos pada approval.
   //
-  // Approval berjalan BERURUTAN: hanya langkah pending dengan urutan terkecil
-  // yang bisa diputuskan (lihat approval-decision di server.ts). Admin &
-  // super_admin boleh meng-override langkah milik orang lain, jadi bagi mereka
-  // dokumen tersebut ikut ditampilkan tapi ditandai sebagai override.
+  // PARALLEL REVIEW: bisa ada beberapa langkah pending sekaligus (satu per reviewer, tidak saling tunggu) —
+  // dicari langkah PENDING milik saya sendiri dulu, lalu yang didelegasikan ke saya, baru (untuk admin/super_admin)
+  // langkah pending mana pun sebagai override.
   const myApprovalQueue = (() => {
     if (!currentUser) return [];
     const canOverride = currentUser.role === "admin" || currentUser.role === "super_admin";
@@ -14117,32 +14195,24 @@ export default function App() {
       .filter((c) => c.status === "OnReview" || c.status === "FinalReview")
       .map((c) => {
         const steps = [...(c.approvalSteps || [])].sort((a, b) => a.order - b.order);
-        const current = steps.find((s) => s.decision === "pending");
+        const pending = steps.filter((s) => s.decision === "pending");
+        if (!pending.length) return null;
+        const own = pending.find((s) => s.approverId === currentUser.id);
+        const delegated = !own ? pending.find((s) => delegatorIds.has(s.approverId)) : undefined;
+        const current = own || delegated || (canOverride ? pending[0] : undefined);
         if (!current) return null;
-        const isMine = current.approverId === currentUser.id;
-        // Dokumen yang giliran orang yang sedang mendelegasikan ke saya juga
-        // masuk antrean saya — itu seluruh gunanya delegasi. Ditandai terpisah
-        // dari "Giliran Anda" supaya jelas ini atas nama siapa.
-        const asDelegate = !isMine && delegatorIds.has(current.approverId);
+        const isMine = !!own;
+        const asDelegate = !isMine && !!delegated;
         if (!isMine && !asDelegate && !canOverride) return null;
-        // Giliran saya dimulai saat approver sebelumnya memutuskan; kalau saya
-        // langkah pertama, sejak dokumen diajukan (updatedAt jadi acuan terdekat
-        // — kontrak tidak menyimpan approvalSubmittedAt untuk ronde berjalan).
-        const prevDecided = steps
-          .filter((s) => s.order < current.order && s.decidedAt)
-          .map((s) => s.decidedAt as string)
-          .sort()
-          .pop();
+        // Baseline waktu menunggu: startedAt disimpan server sejak langkah ini aktif (submit/revoke) — tidak
+        // ada lagi "giliran berpindah" di tengah ronde karena semua langkah sudah aktif sejak awal ronde.
         return {
           contract: c,
           step: current,
           isMine,
           asDelegate,
           totalSteps: steps.length,
-          // startedAt adalah titik mulai yang benar (disimpan server saat
-          // giliran berpindah). prevDecided/updatedAt hanya cadangan untuk
-          // dokumen lama yang diajukan sebelum field itu ada.
-          waitingSince: current.startedAt || prevDecided || c.updatedAt,
+          waitingSince: current.startedAt || c.updatedAt,
         };
       })
       .filter(Boolean)
@@ -18529,7 +18599,7 @@ export default function App() {
                       <div className="space-y-1.5 sm:col-span-2">
                         <label className="block text-xs font-semibold text-slate-300 flex items-center gap-1">
                           Batas Waktu Persetujuan (SLA)
-                          <HelpCircle className="w-3 h-3 text-slate-500" title="Berapa hari sebuah dokumen wajar menggantung di SATU langkah approval. Dihitung sejak giliran orang itu dimulai, bukan sejak dokumen diajukan." />
+                          <HelpCircle className="w-3 h-3 text-slate-500" title="Berapa hari sebuah dokumen wajar menggantung di SATU langkah approval. Semua reviewer aktif paralel sejak diajukan, jadi SLA dihitung sejak langkah masing-masing aktif (biasanya = saat diajukan)." />
                         </label>
                         <div className="flex items-center gap-2">
                           <input
@@ -18544,7 +18614,7 @@ export default function App() {
                           <span className="text-xs text-slate-400">hari per langkah</span>
                         </div>
                         <p className="text-[10px] text-slate-500">
-                          Dihitung sejak giliran seseorang DIMULAI, bukan sejak dokumen diajukan — supaya approver terakhir tidak terlihat terlambat gara-gara lamanya orang sebelum dia.
+                          Review berjalan paralel — semua reviewer aktif sejak dokumen diajukan (atau sejak approval ditarik ulang), jadi SLA tiap orang dihitung dari saat langkahnya sendiri aktif.
                           Melewati batas: ditandai merah di kartu "Perlu Persetujuan Saya" dan mengirim notifikasi ke approver, penggantinya (bila ada delegasi), serta pengaju draft. Isi <b>0</b> untuk mematikan.
                         </p>
                       </div>
@@ -20773,7 +20843,8 @@ export default function App() {
                     </thead>
                     <tbody className="divide-y divide-rs-50 dark:divide-rs-800/60 text-xs font-semibold text-rs-700 dark:text-rs-300">
                       {pageContracts.map(c => {
-                        const pendingStep = (c.status === "OnReview" || c.status === "FinalReview") ? c.approvalSteps?.find((s) => s.decision === "pending") : undefined;
+                        // PARALLEL REVIEW: bisa lebih dari satu reviewer pending sekaligus.
+                        const pendingSteps = (c.status === "OnReview" || c.status === "FinalReview") ? c.approvalSteps?.filter((s) => s.decision === "pending") : undefined;
                         const emp = isEmpDoc(c);
                         return (
                         <tr key={c.id} className={`hover:bg-rs-50/50 dark:hover:bg-rs-800/40 ${selectedContractIds.includes(c.id) ? "bg-[#EFF0FF]/60 dark:bg-indigo-950/20" : ""}`}>
@@ -20799,8 +20870,8 @@ export default function App() {
                             <span className={statusChipCls(c.status)}>
                               {CONTRACT_STATUS_LABEL_ID[c.unifiedStatus || c.status] || contractStatusLabel(c.status)}
                             </span>
-                            {pendingStep && (
-                              <span className="block text-[10px] text-rs-400 font-normal mt-1">Menunggu: {pendingStep.approverName}</span>
+                            {!!pendingSteps?.length && (
+                              <span className="block text-[10px] text-rs-400 font-normal mt-1">Menunggu: {pendingSteps.map((s) => s.approverName).join(", ")}</span>
                             )}
                           </td>
                           <td className="py-3 px-2 text-rs-500 font-medium">
@@ -21188,9 +21259,10 @@ export default function App() {
                   </button>
                   )}
                   {/* Bahasa dokumen — terjemahan AI dijalankan sekali saat
-                      pertama kali butuh teks Inggris, lalu tersimpan. */}
+                      pertama kali butuh teks Inggris, lalu tersimpan.
+                      Dibatasi maksimal 2x pemakaian per dokumen (divalidasi backend). */}
                   {toolbarCatEff === "view" && (
-                  <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-xl p-0.5" title="Bahasa tampilan dokumen. Terjemahan dibuat otomatis oleh AI saat pertama kali dipilih.">
+                  <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-xl p-0.5" title={`Bahasa tampilan dokumen. Terjemahan dibuat otomatis oleh AI saat pertama kali dipilih — tersisa ${Math.max(0, 2 - (selectedContract.translateUsageCount || 0))} dari 2 pemakaian translate untuk dokumen ini.`}>
                     {([
                       { k: "id" as const, label: "ID" },
                       { k: "en" as const, label: "EN" },
@@ -23132,7 +23204,8 @@ export default function App() {
                                   <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-semibold whitespace-nowrap ${
                                     s.decision === "approved" ? "bg-emerald-500/15 text-emerald-300"
                                     : s.decision === "rejected" ? "bg-rose-500/15 text-rose-300"
-                                    : s.id === currentStep?.id ? "bg-indigo-500/20 text-indigo-300"
+                                    // PARALLEL REVIEW: SEMUA langkah pending aktif bersamaan — bukan cuma satu "giliran".
+                                    : s.decision === "pending" ? "bg-indigo-500/20 text-indigo-300"
                                     : "bg-slate-900 text-slate-500 border border-slate-800"
                                   }`}>
                                     {s.decision === "approved" ? <CheckCircle className="w-3 h-3" />
@@ -28206,6 +28279,16 @@ export default function App() {
                   {cmt.status === "accepted" ? "✓ Diterima — sudah diterapkan" : "✕ Ditolak"}
                 </span>
               )}
+              {/* PARALLEL REVIEW: usulan ini tumpang tindih dengan usulan reviewer lain yang belum diputuskan —
+                  "Terima" akan ditolak server (409) sampai salah satunya ditolak/diselesaikan dulu. */}
+              {cmt.status !== "rejected" && (cmt.conflictsWith || []).some((cid) => {
+                const other = clauseComments.find((c) => c.id === cid);
+                return other && other.status !== "rejected";
+              }) && (
+                <span title="Usulan ini bentrok dengan usulan reviewer lain pada bagian teks yang sama — selesaikan salah satunya dulu sebelum bisa diterima." className="inline-block text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                  ⚠ Bentrok usulan lain
+                </span>
+              )}
               <p className={`text-[11px] leading-relaxed whitespace-pre-wrap ${cmt.resolved ? "text-slate-500 line-through" : "text-slate-300"}`}>{cmt.text}</p>
               {replies.map((rp) => (
                 <div key={rp.id} className="ml-1 pl-2 border-l border-slate-700 pt-1">
@@ -28295,7 +28378,7 @@ export default function App() {
               {turn.canDecide && (
                 <div className="flex items-center gap-1.5 px-2 py-1 rounded-xl bg-indigo-500/10 border border-indigo-500/25">
                   <span className="text-[10px] font-semibold text-slate-200 whitespace-nowrap">
-                    {turn.isAdminOverride ? `Override atas nama ${turn.currentStep?.approverName}` : "Giliran Anda"} · {selectedContract.status === "FinalReview" ? "Review Final" : "Review Internal"} ({turn.currentStep?.order}/{turn.steps.length})
+                    {turn.isAdminOverride ? `Override atas nama ${turn.currentStep?.approverName}` : "Tinjauan Anda"} · {selectedContract.status === "FinalReview" ? "Review Final" : "Review Internal"} ({turn.pending.length > 1 ? `paralel, ${turn.pending.length} reviewer aktif` : `${turn.currentStep?.order}/${turn.steps.length}`})
                   </span>
                   <button
                     onClick={() => setRevisionRequestOpen(true)}
@@ -28387,13 +28470,16 @@ export default function App() {
             )}
 
             {isUploadReview ? (
-              <div className="shrink-0 px-5 py-2 border-b border-slate-800/60 bg-slate-900/30 text-[10px] text-slate-500">
+              <div className="shrink-0 px-5 py-2 border-b border-slate-800/60 bg-slate-900/30 text-[10px] text-slate-500 flex items-center flex-wrap gap-x-3">
                 {selectedContract.currentDocument?.format === "docx" && !reviewTrackOff && (
                   <button type="button" onClick={() => setReviewTrackMode((v) => !v)} className="mr-3 px-2 py-1 rounded-lg border border-indigo-500/40 text-indigo-300 font-bold cursor-pointer">
                     {reviewTrackMode ? "Pakai komentar margin (cara lama)" : "Pakai Track Changes (editor Word)"}
                   </button>
                 )}
-                {trackOn ? <>Edit langsung di dokumen: setiap perubahan <b className="text-slate-300">tercatat dengan nama & waktu</b> (Track Changes), komentar lewat menu Komentar. Riwayat perubahan dilihat langsung di editor (tab Review).</> : <>Dokumen ditampilkan <b className="text-slate-300">apa adanya</b>. Pada dokumen Word, <b className="text-slate-300">sorot teks</b> → ✎ Komentar / ✂ Coret / ⇄ Ganti; usulan baru mengubah dokumen setelah <b className="text-slate-300">Diterima</b>. Komentar umum ada di kolom kanan.</>}
+                <span className="flex-1 min-w-48">{trackOn ? <>Edit langsung di dokumen: setiap perubahan <b className="text-slate-300">tercatat dengan nama & waktu</b> (Track Changes), komentar lewat menu Komentar. Riwayat perubahan dilihat langsung di editor (tab Review).</> : <>Dokumen ditampilkan <b className="text-slate-300">apa adanya</b>. Pada dokumen Word, <b className="text-slate-300">sorot teks</b> → ✎ Komentar / ✂ Coret / ⇄ Ganti; usulan baru mengubah dokumen setelah <b className="text-slate-300">Diterima</b>. Komentar umum ada di kolom kanan.</>}</span>
+                {/* Tombol Translate dipindah ke UploadedDocumentWorkspace (workspace dokumen Draft) — hasil
+                    Translate sekarang jadi VERSI BARU aktif (V.2), yang hanya aman dibuat selagi kontrak
+                    Draft, jadi tidak relevan lagi ditampilkan di toolbar Mode Tinjau (status OnReview) ini. */}
               </div>
             ) : reAnchoringCommentId ? (
               <div className="shrink-0 px-5 py-2 border-b border-indigo-500/30 bg-indigo-500/10 text-[11px] text-indigo-300 flex items-center gap-3 flex-wrap">

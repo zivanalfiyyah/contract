@@ -82,9 +82,10 @@ export const isAdminLike = (role?: string) => role === "admin" || role === "supe
 export const isEmployeeContractLike = (c: { party2Type?: string; employmentType?: string }) =>
   c.party2Type === "Karyawan" || c.party2Type === "Employee";
 
-// Review berurutan: approver di langkah berikutnya BARU terlibat (boleh melihat
-// dokumen / menerima notifikasi) setelah langkah sebelumnya disetujui. Langkah
-// yang sudah pernah memutuskan atau sudah mulai (startedAt) juga dihitung.
+// PARALLEL REVIEW: setiap langkah mendapat startedAt SERENTAK sejak diajukan/ditarik (lihat submit-review &
+// approval-revoke di server.ts) — jadi semua reviewer "reached" (boleh melihat dokumen & menerima notifikasi)
+// sejak awal ronde, tidak menunggu langkah sebelumnya disetujui. `i === 0` dipertahankan sebagai jaring
+// pengaman untuk data lama (ronde dari sebelum field startedAt ada).
 type StepLike = { approverId?: string; decidedByDelegateId?: string; order?: number; decision?: string; startedAt?: string };
 export function reachedApprovalSteps<T extends StepLike>(steps: T[] | undefined): T[] {
   const sorted = [...(steps || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -149,6 +150,7 @@ export const PERMISSIONS: readonly PermDef[] = [
   { key: "contract.move", group: "Dokumen (Eksternal & Karyawan)", label: "Pindahkan dokumen ke folder/kategori arsip", defaults: ["legal"] },
   { key: "contract.classify", group: "Dokumen (Eksternal & Karyawan)", label: "Ubah klasifikasi & nomor dokumen", defaults: ["admin", "legal", "hr_ga"] },
   { key: "contract.bulk", group: "Dokumen (Eksternal & Karyawan)", label: "Impor massal & kirim pengingat massal", defaults: ["admin", "legal", "hr_ga"] },
+  { key: "contract.translate", group: "Dokumen (Eksternal & Karyawan)", label: "Terjemahkan dokumen (AI)", defaults: ["admin", "legal"], hint: "Dibatasi maksimal 2 kali pemakaian per dokumen, divalidasi di backend." },
   // --- Review ---
   { key: "review.access", group: "Review & Persetujuan", label: "Mode Tinjau: komentar / coret / ganti", defaults: ["admin", "legal"], hint: "Approver yang ditunjuk Legal & pembuat dokumen tetap bisa meninjau dokumen mereka walau role-nya tidak dicentang." },
   { key: "review.markup_decide", group: "Review & Persetujuan", label: "Terima / tolak usulan coret & ganti", defaults: ["admin", "legal", "hr_ga"], hint: "Tetap hanya untuk pembuat/pengaju dokumen (atau admin)." },

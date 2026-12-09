@@ -5477,6 +5477,38 @@ async function dsStoreImage(contract: Contract, signer: DigitalSigner, img: { bu
   signer.imageKey = stored.key || key; signer.imageUrl = stored.url;
 }
 
+// Gambar TTD per pihak (indeks 0 = Pihak Pertama, 1 = Pihak Kedua), diambil dari penanda tangan yang SUDAH
+// menandatangani pada alur TTD Digital. Dipakai untuk menyisipkan tanda tangan ke area yang sudah tersedia
+// di dalam dokumen (bukan sekadar lembar terpisah). Bila satu pihak punya >1 penanda tangan, dipakai yang
+// pertama ditemukan sudah menandatangani — keterbatasan ini dilaporkan, bukan diam-diam diasumsikan benar.
+async function digitalSigningImages(contract: Contract): Promise<(DigitalSignatureInput | undefined)[]> {
+  const ds = contract.digitalSigning;
+  const out: (DigitalSignatureInput | undefined)[] = [];
+  if (!ds) return out;
+  for (const sg of ds.signers) {
+    if (!sg.signedAt) continue;
+    const idx = sg.party - 1;
+    if (out[idx]) continue;
+    const buf = await dsReadImage(sg);
+    if (buf) out[idx] = { bytes: buf };
+  }
+  return out;
+}
+/** Peran+nama per pihak untuk tabel tanda tangan, diturunkan dari daftar penanda tangan TTD Digital. */
+function digitalSigningSignatureInputs(contract: Contract): SignatureInput[] {
+  const ds = contract.digitalSigning;
+  if (!ds || !ds.signers.length) return [];
+  const byParty = new Map<number, DigitalSigner>();
+  for (const sg of ds.signers) if (!byParty.has(sg.party)) byParty.set(sg.party, sg);
+  const maxParty = Math.max(...ds.signers.map((x) => x.party));
+  const out: SignatureInput[] = [];
+  for (let p = 1; p <= maxParty; p++) {
+    const sg = byParty.get(p);
+    out.push({ role: sg?.role || (p === 1 ? "Pihak Pertama" : "Pihak Kedua"), name: sg?.name || "" });
+  }
+  return out;
+}
+
 app.post("/api/contracts/:id/digital-signing/start", requireAuth, requirePerm("signing.manage"), (req: AuthedRequest, res) => {
   const db = loadDB();
   const contract = findOwnedContract(db, req, req.params.id);
@@ -5592,8 +5624,36 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
   const ds = contract.digitalSigning;
   if (!ds || !ds.completedAt) return res.status(400).json({ error: "Semua penanda tangan harus sudah menandatangani." });
   if (contract.status !== "FullyApproved") return res.status(400).json({ error: "Dokumen sudah tidak berada di tahap Proses TTD." });
+  const versionsBefore = uploadedDocumentVersions(db, contract);
+  const curNumBefore = currentDocumentVersionNumber(contract, versionsBefore);
   let loaded: ContractFileForView;
   try { loaded = await loadContractFileForView(contract); } catch (err: any) { return res.status(err?.status || 500).json({ error: err?.message || "Gagal membaca dokumen." }); }
+  // Sisipkan tanda tangan ke AREA tanda tangan yang sudah ada di badan dokumen (bukan sekadar lembar
+  // terpisah) selama dokumen masih berformat Word — area ini dibangun ulang per pihak & per rangkap oleh
+  // signatureBlockXml/sigTable (template-docx.ts), yang sama persis dipakai fitur Tata Letak Word, supaya
+  // posisi & proporsi gambar konsisten dan dua rangkap tervalidasi independen (dibangun ulang, bukan ditebak).
+  let embeddedInBody = false;
+  let embedNote: string | undefined;
+  if (!loaded.isPdf && /wordprocessingml|msword/i.test(loaded.mime)) {
+    try {
+      const digitalArr = await digitalSigningImages(contract);
+      const sigInputs = digitalSigningSignatureInputs(contract);
+      if (sigInputs.length && digitalArr.some(Boolean)) {
+        const copies: 1 | 2 = contract.signatureFormat === "dua_rangkap" ? 2 : 1;
+        const meterai = !!contract.showMeteraiPlaceholder;
+        const signedDocx = await patchLayout(loaded.buf, { ttd: { signatures: sigInputs, options: { copies, meterai }, digital: digitalArr } });
+        loaded = { ...loaded, buf: await refreshTailExact(signedDocx) };
+        embeddedInBody = true;
+      } else {
+        embedNote = "Tidak ada gambar TTD penanda tangan yang bisa disisipkan ke badan dokumen; tanda tangan tetap dilampirkan sebagai lembar bukti terpisah.";
+      }
+    } catch (err) {
+      logger.warn({ err, contractId: contract.id }, "TTD Digital: gagal menyisipkan tanda tangan ke badan dokumen Word, lanjut dengan lembar bukti terpisah");
+      embedNote = "Tanda tangan tidak dapat disisipkan ke area dokumen asli (dokumen tidak dibangun sistem ini) — dilampirkan sebagai lembar bukti terpisah.";
+    }
+  } else if (!loaded.isPdf) {
+    embedNote = "Dokumen sumber bukan berkas Word/PDF — tanda tangan hanya bisa dilampirkan sebagai lembar bukti terpisah.";
+  }
   if (!loaded.isPdf && /wordprocessingml|msword/i.test(loaded.mime)) {
     try { loaded = { buf: await convertedPdfFor(loaded.buf), mime: "application/pdf", fileName: loaded.fileName.replace(/\.[^.]+$/, "") + ".pdf", isPdf: true }; }
     catch { return res.status(500).json({ error: "Gagal mengonversi dokumen Word ke PDF." }); }
@@ -5605,9 +5665,11 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
   const W = 595.28, H = 841.89, M = 56;
   let page = doc.addPage([W, H]);
   const t = (txt: string, x: number, y: number, size = 10, f = font) => page.drawText(sanitizeForStandardFont(txt), { x, y, size, font: f, color: rgb(0.1, 0.1, 0.1) });
-  t("LEMBAR TANDA TANGAN DIGITAL", M, H - M - 10, 14, bold);
+  t("LEMBAR BUKTI TANDA TANGAN DIGITAL", M, H - M - 10, 14, bold);
   t(`${contract.contractNumber} - ${contract.title}`.slice(0, 95), M, H - M - 30, 9);
-  t("Rangkap 1 - ditandatangani secara elektronik oleh para pihak berikut:", M, H - M - 46, 9);
+  t(embeddedInBody
+    ? "Tanda tangan sudah disisipkan pada area tanda tangan di badan dokumen. Halaman ini adalah bukti/metadata tambahan:"
+    : "Rangkap 1 - ditandatangani secara elektronik oleh para pihak berikut:", M, H - M - 46, 9);
   let y = H - M - 80;
   for (const sg of ds.signers.slice().sort((a, b) => a.party - b.party)) {
     if (y < 190) { page = doc.addPage([W, H]); y = H - M - 20; }
@@ -5641,8 +5703,20 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
     details: `Menerbitkan dokumen TTD digital "${contract.title}" (SHA-256: ${proofHash.slice(0, 16)}…) — status Arsip`,
   });
   applyArchiveEffects(db, req, contract, "TTD digital diterbitkan", fname, linkedJob?.id);
+  // Integrasi Versioning: hasil TTD tersimpan lewat mekanisme versi yang sama dipakai fitur lain
+  // (Translate, Layout, dst.) — bukan hanya masterPdfUrl — supaya riwayat versi tetap konsisten dan
+  // versi sebelumnya (V.1 dst.) tidak tersentuh/tertimpa.
+  try {
+    const file = buildDocumentRef(out, stored, fname, "pdf", req.user!.name);
+    pushDocumentVersion(db, req, contract, file, {
+      comment: `TTD Digital diterbitkan (${embeddedInBody ? "tanda tangan disisipkan ke badan dokumen" : "tanda tangan dilampirkan sebagai lembar terpisah"}) — SHA-256 ${proofHash.slice(0, 16)}…`,
+      basedOnVersion: curNumBefore, editMethod: "sign", forceNew: true,
+    });
+  } catch (err) {
+    logger.warn({ err, contractId: contract.id }, "TTD Digital: gagal mencatat versi dokumen (masterPdfUrl tetap tersimpan)");
+  }
   saveDB(db);
-  res.json({ success: true, contract });
+  res.json({ success: true, contract, signatureEmbedNote: embedNote, signatureEmbeddedInBody: embeddedInBody });
 });
 
 // Kode & link penanda tangan eksternal: kedaluwarsakan sekarang / buat ulang (token + kode baru).

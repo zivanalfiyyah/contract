@@ -26,6 +26,8 @@ export interface NarrativeRow {
   renumbered: boolean;
   parts?: DiffPart[];
   implications: string[];
+  /** Kategori status perubahan untuk matriks hasil (bisa lebih dari satu), mis. "Perubahan pembayaran". */
+  categories: string[];
 }
 export interface NarrativeComparison { rows: NarrativeRow[]; summary: Record<NarrativeStatus, number> }
 
@@ -124,8 +126,34 @@ const PROHIBITION = /\b(tidak boleh|dilarang|tidak diperkenankan|shall not|must 
 const NEGATION = /\b(tidak|bukan|tanpa|not|no)\b/gi;
 const NUM_RE = /(?:rp\.?\s*)?\d[\d.,]*(?:\s*(?:%|persen|hari|minggu|bulan|tahun|jam|days?|months?|years?))?/gi;
 const PARTY_RE = /pihak\s+(pertama|kedua|ketiga)|first party|second party/gi;
+const DURATION_RE = /\b(jangka waktu|durasi|tenggat|jatuh tempo|berlaku selama|masa berlaku|term(ination)? period)\b/i;
+const PAYMENT_RE = /\b(pembayaran|biaya|nilai kontrak|tarif|invoice|pembiayaan|payment|fee|price)\b/i;
+const LIABILITY_RE = /\b(tanggung jawab|ganti rugi|liabilitas|pertanggungjawaban|liability|indemnif)\b/i;
+const TERMINATION_RE = /\b(pengakhiran|mengakhiri|pemutusan|berakhirnya|terminasi|termination|terminate)\b/i;
 
 function listOf(re: RegExp, s: string): string[] { return (s.match(re) || []).map((x) => x.trim().toLowerCase()); }
+
+/**
+ * Kategori status perubahan untuk kolom matriks (Status & Implikasi) — berbasis kata kunci yang bisa
+ * diperiksa pada teks, BUKAN kesimpulan hukum. Hasil bisa lebih dari satu kategori sekaligus.
+ */
+export function categorizeChange(oldText: string | undefined, newText: string | undefined, status: NarrativeStatus): string[] {
+  if (status === "baru") return ["Penambahan"];
+  if (status === "dihapus") return ["Penghapusan"];
+  if (status === "tetap" || status === "pindah") return [];
+  const o = oldText || "", n = newText || "";
+  const had = (re: RegExp, s: string) => re.test(s);
+  const out: string[] = [];
+  if (had(DURATION_RE, o) || had(DURATION_RE, n)) out.push("Perubahan jangka waktu");
+  if (had(PAYMENT_RE, o) || had(PAYMENT_RE, n)) out.push("Perubahan pembayaran");
+  if (had(LIABILITY_RE, o) || had(LIABILITY_RE, n)) out.push("Perubahan tanggung jawab");
+  if (had(TERMINATION_RE, o) || had(TERMINATION_RE, n)) out.push("Perubahan ketentuan pengakhiran");
+  if (had(OBLIGATION, o) !== had(OBLIGATION, n) || had(PROHIBITION, o) !== had(PROHIBITION, n) || had(PERMISSION, o) !== had(PERMISSION, n)) {
+    out.push("Perubahan hak atau kewajiban");
+  }
+  if (!out.length) out.push("Perubahan redaksi");
+  return out;
+}
 
 export function ruleImplications(oldText: string | undefined, newText: string | undefined, status: NarrativeStatus, renumbered: boolean): string[] {
   const out: string[] = [];
@@ -206,7 +234,7 @@ export function compareNarratives(oldUnits: NarrativeUnit[], newUnits: Narrative
   const mkRow = (status: NarrativeStatus, o: NarrativeUnit | undefined, n: NarrativeUnit | undefined, sim: number): NarrativeRow => {
     const renumbered = !!(o && n && o.label !== n.label);
     const parts = status === "diubah" && o && n ? (diffWordsWithSpace(o.text, n.text) as DiffPart[]).map((p) => ({ value: p.value, added: p.added || undefined, removed: p.removed || undefined })) : undefined;
-    return { key: `${o?.id || "-"}:${n?.id || "-"}`, status, old: o, new: n, similarity: Math.round(sim * 100) / 100, renumbered, parts, implications: ruleImplications(o?.text, n?.text, status, renumbered) };
+    return { key: `${o?.id || "-"}:${n?.id || "-"}`, status, old: o, new: n, similarity: Math.round(sim * 100) / 100, renumbered, parts, implications: ruleImplications(o?.text, n?.text, status, renumbered), categories: categorizeChange(o?.text, n?.text, status) };
   };
   // Baris dihapus disisipkan setelah baris yang memuat narasi lama sebelumnya (supaya tetap dekat konteksnya).
   const deletedAfter = new Map<number, number[]>(); // oi pasangan sebelumnya → daftar oi dihapus

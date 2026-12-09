@@ -832,7 +832,7 @@ export interface ContractVersion {
   isOriginal?: boolean;
   file?: StoredDocumentRef;
   basedOnVersion?: number;
-  editMethod?: "original" | "docx-inline" | "pdf-overlay" | "pdf-text" | "revision-upload" | "converted" | "pdf-to-docx" | "onlyoffice" | "layout" | "sync" | "review" | "translate";
+  editMethod?: "original" | "docx-inline" | "pdf-overlay" | "pdf-text" | "revision-upload" | "converted" | "pdf-to-docx" | "onlyoffice" | "layout" | "sync" | "review" | "translate" | "sign";
   // Id sesi editor ONLYOFFICE yang membuat versi ini; simpanan berikutnya dari sesi yang sama menimpa versi ini.
   editSession?: string;
   // Draf kerja: hasil simpan-otomatis editor yang BELUM dijadikan versi resmi. Tiap simpan otomatis menimpa

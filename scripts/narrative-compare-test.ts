@@ -25,6 +25,11 @@ ok(transport.implications.some((i) => /nomor pasal/.test(i)), "implikasi menyebu
 const pay = find("paling lambat");
 ok(pay.status === "diubah" && pay.parts!.some((x) => x.removed && x.value.includes("30")) && pay.parts!.some((x) => x.added && x.value.includes("14")), "perubahan substansi terdeteksi + bagian teks spesifik (30 → 14)");
 ok(pay.implications.some((i) => /30/.test(i) && /14/.test(i)), "implikasi perubahan angka/tenggat dijelaskan");
+ok(pay.categories.includes("Perubahan pembayaran"), "kategori status: pembayaran terdeteksi pada perubahan tenggat biaya");
+const dur = compareNarratives(unitsFromClauses([{ title: "X", text: "Jangka waktu perjanjian ini berlaku selama 1 tahun." }]), unitsFromClauses([{ title: "X", text: "Jangka waktu perjanjian ini berlaku selama 2 tahun." }]));
+ok(dur.rows[0].categories.includes("Perubahan jangka waktu"), "kategori status: jangka waktu terdeteksi via kata kunci");
+ok(find("pengantaran").categories.includes("Penambahan"), "kategori status: narasi baru → Penambahan");
+ok(find("belum diatur").categories.includes("Penghapusan"), "kategori status: narasi dihapus → Penghapusan");
 ok(find("pengantaran").status === "baru", "narasi baru terdeteksi");
 ok(find("belum diatur").status === "dihapus", "narasi dihapus terdeteksi");
 const conf = find("kerahasiaan informasi");

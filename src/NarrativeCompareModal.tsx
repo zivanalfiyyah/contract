@@ -120,6 +120,9 @@ export default function NarrativeCompareModal({ oldSide, newSide, onClose }: Pro
                     </td>
                     <td className="p-3">
                       <b className={TONE[r.status]}>{LABEL[r.status]}</b>
+                      {r.categories?.filter((c) => c !== "Perubahan redaksi" && c !== "Perubahan lainnya").map((c) => (
+                        <div key={c} className="text-[10px] text-indigo-700 bg-indigo-50 rounded px-1 mt-0.5 inline-block mr-0.5">{c}</div>
+                      ))}
                       {r.renumbered && <div className="text-[10px] text-slate-500 mt-0.5">nomor pasal berubah</div>}
                       {r.old && r.new && r.status !== "tetap" && <div className="text-[10px] text-slate-400 mt-0.5">kemiripan {Math.round(r.similarity * 100)}%</div>}
                     </td>

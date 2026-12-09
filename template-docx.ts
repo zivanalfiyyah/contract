@@ -193,17 +193,18 @@ export interface SignatureOptions { copies: 1 | 2; meterai: boolean }
 /** Gambar tanda tangan digital Pihak Pertama. */
 export interface DigitalSignatureInput { bytes: Buffer }
 
-/** Satu tabel tanda tangan: peran, ruang tanda tangan (+ kotak meterai di pihak `meteraiIdx`, + gambar TTD digital di pihak pertama), ( nama ). */
-function sigTable(sigs: SignatureInput[], meteraiIdx: number, digital: { rid: string; cx: number; cy: number } | null): string {
+/** Satu tabel tanda tangan: peran, ruang tanda tangan (+ kotak meterai di pihak `meteraiIdx`, + gambar TTD digital per pihak sesuai indeksnya), ( nama ). */
+function sigTable(sigs: SignatureInput[], meteraiIdx: number, digitalArr: ({ rid: string; cx: number; cy: number } | null)[]): string {
   const n = Math.max(sigs.length, 1);
   const w = Math.floor(9026 / n);
   const row = (inner: (s: SignatureInput, i: number) => string, h?: number) =>
     `<w:tr><w:trPr><w:cantSplit/>${h ? `<w:trHeight w:val="${h}" w:hRule="atLeast"/>` : ""}</w:trPr>${sigs.map((s, i) => `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${inner(s, i)}</w:tc>`).join("")}</w:tr>`;
   const boxP = (extraRun: string) => `<w:p><w:pPr><w:keepNext/><w:pBdr><w:top w:val="dashed" w:sz="6" w:space="4" w:color="64748B"/><w:left w:val="dashed" w:sz="6" w:space="4" w:color="64748B"/><w:bottom w:val="dashed" w:sz="6" w:space="4" w:color="64748B"/><w:right w:val="dashed" w:sz="6" w:space="4" w:color="64748B"/></w:pBdr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="${Math.max(Math.floor(w / 2) - 700, 0)}" w:right="${Math.max(Math.floor(w / 2) - 700, 0)}"/><w:jc w:val="center"/></w:pPr>${extraRun}<w:r><w:rPr><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:t>METERAI</w:t></w:r><w:r><w:rPr><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:br/><w:t>Rp10.000</w:t></w:r></w:p>`;
   // Tanda tangan digital: bila kolom ini juga bermeterai, TTD menimpa kotak meterai (seperti tanda tangan basah);
-  // bila tidak, TTD berdiri sendiri di tengah ruang tanda tangan.
+  // bila tidak, TTD berdiri sendiri di tengah ruang tanda tangan. Tiap pihak (indeks kolom i) punya gambarnya
+  // sendiri — bukan hanya Pihak Pertama — supaya posisi tanda tangan tepat pada area pihak yang bersangkutan.
   const cell = (i: number) => {
-    const sig = digital && i === 0 ? digital : null;
+    const sig = digitalArr[i] || null;
     if (i === meteraiIdx) return boxP(sig ? anchorRun(sig.rid, sig.cx, sig.cy, "Tanda tangan digital", -Math.round(sig.cy * 0.35)) : "");
     if (sig) return `<w:p><w:pPr><w:keepNext/><w:spacing w:after="0"/><w:jc w:val="center"/></w:pPr>${drawingRun(sig.rid, sig.cx, sig.cy, "Tanda tangan digital")}</w:p>`;
     return "";
@@ -232,18 +233,20 @@ const isRangkapBreak = (x: Node): boolean =>
   x.nodeName === "w:p" && (
     Array.from((x as Element).getElementsByTagName("w:pageBreakBefore")).length > 0 ||
     Array.from((x as Element).getElementsByTagName("w:br")).some((b) => (b as Element).getAttribute("w:type") === "page"));
-export function signatureBlockXml(sigs: SignatureInput[], o: SignatureOptions, media: Media, digital?: DigitalSignatureInput): string {
+export function signatureBlockXml(sigs: SignatureInput[], o: SignatureOptions, media: Media, digital?: DigitalSignatureInput | (DigitalSignatureInput | undefined)[]): string {
   const holder = (i: number) => sigs[i]?.role || (i === 0 ? "Pihak Pertama" : "Pihak Kedua");
-  let dg: { rid: string; cx: number; cy: number } | null = null;
-  if (digital) {
-    const info = imageInfo(digital.bytes, "");
-    if (info) {
-      const colW = Math.floor(9026 / Math.max(sigs.length, 1)) * 635; // twips -> EMU
-      const { cx, cy } = fitEmu(info.width, info.height, colW * 0.8, 760000);
-      dg = { rid: media.add(digital.bytes, info.ext), cx, cy };
-    }
-  }
-  const t = (idx: number) => sigTable(sigs, idx, dg);
+  // Kompatibel dengan pemanggil lama (satu gambar = org-wide stamp Pihak Pertama) maupun
+  // pemanggil baru (satu gambar per pihak, mis. hasil TTD Digital per penanda tangan).
+  const digitalList: (DigitalSignatureInput | undefined)[] = Array.isArray(digital) ? digital : digital ? [digital] : [];
+  const colW = Math.floor(9026 / Math.max(sigs.length, 1)) * 635; // twips -> EMU
+  const dgArr: ({ rid: string; cx: number; cy: number } | null)[] = digitalList.map((d) => {
+    if (!d) return null;
+    const info = imageInfo(d.bytes, "");
+    if (!info) return null;
+    const { cx, cy } = fitEmu(info.width, info.height, colW * 0.8, 760000);
+    return { rid: media.add(d.bytes, info.ext), cx, cy };
+  });
+  const t = (idx: number) => sigTable(sigs, idx, dgArr);
   const sdtInner = (() => {
     if (o.copies === 2 && sigs.length > 1) {
       return capt(`Rangkap 1 dari 2 — dipegang ${holder(0)}${o.meterai ? " (bermeterai)" : ""}`) + t(o.meterai ? 0 : -1) +
@@ -258,7 +261,7 @@ export function signatureBlockXml(sigs: SignatureInput[], o: SignatureOptions, m
 export interface LayoutPatch {
   /** undefined = biarkan; null = hapus blok; objek = pasang/ganti blok. */
   kop?: { letterhead: LetterheadInput } | null;
-  ttd?: { signatures: SignatureInput[]; options: SignatureOptions; digital?: DigitalSignatureInput } | null;
+  ttd?: { signatures: SignatureInput[]; options: SignatureOptions; digital?: DigitalSignatureInput | (DigitalSignatureInput | undefined)[] } | null;
 }
 
 

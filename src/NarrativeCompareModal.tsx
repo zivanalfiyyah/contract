@@ -8,13 +8,15 @@ import { ArrowLeftRight, Upload } from "lucide-react";
 
 type Status = "tetap" | "pindah" | "diubah" | "baru" | "dihapus";
 interface Unit { id: string; label: string; heading?: string; text: string; order: number }
-interface Row { key: string; status: Status; old?: Unit; new?: Unit; similarity: number; renumbered: boolean; parts?: { value: string; added?: boolean; removed?: boolean }[]; implications: string[] }
+interface Row { key: string; status: Status; old?: Unit; new?: Unit; similarity: number; renumbered: boolean; parts?: { value: string; added?: boolean; removed?: boolean }[]; implications: string[]; categories?: string[] }
 interface Result { oldLabel: string; newLabel: string; rows: Row[]; summary: Record<Status, number> }
 export interface CompareSide { contractId?: string; label?: string }
 interface Props { oldSide: CompareSide; newSide: CompareSide; onClose: () => void }
 
-const LABEL: Record<Status, string> = { tetap: "Tetap", pindah: "Pindah Urutan", diubah: "Diubah", baru: "Narasi Baru", dihapus: "Dihapus" };
-const TONE: Record<Status, string> = { tetap: "text-slate-500", pindah: "text-indigo-700", diubah: "text-amber-700", baru: "text-emerald-700", dihapus: "text-rose-700" };
+const LABEL: Record<Status, string> = { tetap: "Tetap", pindah: "Pindah", diubah: "Diubah", baru: "Klausul Baru", dihapus: "Dihapus" };
+// Kategori yang hanya mengulang status tidak ditampilkan lagi di sel Status & Implikasi.
+const GENERIC_CATEGORIES = new Set(["Penambahan", "Penghapusan", "Perubahan redaksi", "Perubahan lainnya"]);
+const TONE: Record<Status, string> = { tetap: "text-rs-500", pindah: "text-indigo-700", diubah: "text-amber-700", baru: "text-emerald-700", dihapus: "text-rose-700" };
 
 const fileToBase64 = (f: File) => new Promise<string>((ok, fail) => {
   const r = new FileReader();
@@ -28,7 +30,7 @@ export default function NarrativeCompareModal({ oldSide, newSide, onClose }: Pro
   const [res, setRes] = useState<Result | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
-  const [onlyChanged, setOnlyChanged] = useState(false);
+  const [onlyChanged, setOnlyChanged] = useState(true);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [noteErr, setNoteErr] = useState("");
@@ -66,11 +68,13 @@ export default function NarrativeCompareModal({ oldSide, newSide, onClose }: Pro
     finally { setBusy(false); }
   };
 
-  const unitCell = (u?: Unit) => u ? <><b>{u.label}</b>{u.heading ? <div className="text-slate-500">{u.heading}</div> : null}</> : "-";
+  const unitCell = (u?: Unit) => u ? <><div className="font-semibold text-rs-900">{u.label}</div>{u.heading ? <div className="text-rs-500 mt-0.5">{u.heading}</div> : null}</> : <span className="text-rs-400">-</span>;
+  const TH = "sticky top-0 z-10 bg-[#003580] text-white text-left text-[13px] font-semibold normal-case tracking-normal p-3 border-r border-white/20 last:border-r-0";
+  const TD = "p-3 border-b border-r border-rs-200 last:border-r-0 align-top text-rs-800 bg-white";
 
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="bg-white text-slate-800 rounded-2xl w-full max-w-7xl h-[90vh] flex flex-col overflow-hidden shadow-2xl" data-testid="narrative-compare">
+      <div onClick={(e) => e.stopPropagation()} className="bg-white text-rs-800 rounded-2xl w-full max-w-7xl h-[90vh] flex flex-col overflow-hidden shadow-2xl" data-testid="narrative-compare">
         <div className="bg-amber-500 text-white px-6 py-4 flex items-center justify-between gap-3 flex-wrap">
           <h3 className="font-bold text-lg flex items-center gap-2"><ArrowLeftRight className="w-5 h-5" /> Matriks Sandingan (berbasis narasi)</h3>
           <div className="flex items-center gap-2 text-xs flex-wrap">
@@ -86,58 +90,55 @@ export default function NarrativeCompareModal({ oldSide, newSide, onClose }: Pro
           </div>
         </div>
         {res && (
-          <div className="px-6 py-2 bg-amber-50 text-[11px] text-slate-600 flex flex-wrap gap-x-4">
+          <div className="px-6 py-2 bg-amber-50 text-xs text-rs-600 flex flex-wrap gap-x-4">
             {(Object.keys(LABEL) as Status[]).map((k) => <span key={k}><b className={TONE[k]}>{LABEL[k]}</b>: {res.summary[k] || 0}</span>)}
           </div>
         )}
-        <div className="flex-1 overflow-auto p-4">
-          {loading && <p className="p-8 text-center text-slate-500 text-sm">Membandingkan narasi…</p>}
+        <div className="flex-1 overflow-auto bg-white">
+          {loading && <p className="p-8 text-center text-rs-500 text-sm">Membandingkan narasi…</p>}
           {err && <p className="p-8 text-center text-rose-600 text-sm">{err}</p>}
           {res && !loading && (
-            <table className="w-full text-xs border-collapse">
-              <thead className="sticky top-0">
-                <tr className="bg-[#003580] text-white text-left">
-                  <th className="p-3 w-[8%]">Pasal Pembanding</th>
-                  <th className="p-3 w-[27%]">Narasi Pembanding<div className="font-normal opacity-80 truncate">{res.oldLabel}</div></th>
-                  <th className="p-3 w-[8%]">Pasal Dokumen Ini</th>
-                  <th className="p-3 w-[27%]">Narasi Dokumen Ini<div className="font-normal opacity-80 truncate">{res.newLabel}</div></th>
-                  <th className="p-3 w-[8%]">Status</th>
-                  <th className="p-3">Implikasi</th>
+            <table className="plain-table w-full table-fixed text-[13px] border-separate border-spacing-0 bg-white text-rs-800">
+              <thead>
+                <tr>
+                  <th className={`${TH} w-[9%]`}>Pasal / Ayat Pembanding</th>
+                  <th className={`${TH} w-[29%]`}>Teks Pembanding<div className="font-normal text-[11px] opacity-80 truncate">{res.oldLabel}</div></th>
+                  <th className={`${TH} w-[9%]`}>Pasal / Ayat Dokumen Ini</th>
+                  <th className={`${TH} w-[29%]`}>Teks Dokumen Ini<div className="font-normal text-[11px] opacity-80 truncate">{res.newLabel}</div></th>
+                  <th className={`${TH} w-[24%]`}>Status &amp; Implikasi</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r) => (
-                  <tr key={r.key} className="border-b border-slate-200 align-top" data-status={r.status}>
-                    <td className="p-3">{unitCell(r.old)}</td>
-                    <td className="p-3 leading-relaxed whitespace-pre-wrap">
-                      {r.old ? (r.parts ? r.parts.filter((p) => !p.added).map((p, i) => p.removed ? <mark key={i} className="bg-rose-100 text-rose-800 line-through rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>)
-                        : r.status === "dihapus" ? <mark className="bg-rose-100 text-rose-800 line-through rounded px-0.5">{r.old.text}</mark> : r.old.text) : "-"}
-                    </td>
-                    <td className="p-3">{unitCell(r.new)}</td>
-                    <td className="p-3 leading-relaxed whitespace-pre-wrap">
-                      {r.new ? (r.parts ? r.parts.filter((p) => !p.removed).map((p, i) => p.added ? <mark key={i} className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>)
-                        : r.status === "baru" ? <mark className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{r.new.text}</mark> : r.new.text) : "-"}
-                    </td>
-                    <td className="p-3">
-                      <b className={TONE[r.status]}>{LABEL[r.status]}</b>
-                      {r.categories?.filter((c) => c !== "Perubahan redaksi" && c !== "Perubahan lainnya").map((c) => (
-                        <div key={c} className="text-[10px] text-indigo-700 bg-indigo-50 rounded px-1 mt-0.5 inline-block mr-0.5">{c}</div>
-                      ))}
-                      {r.renumbered && <div className="text-[10px] text-slate-500 mt-0.5">nomor pasal berubah</div>}
-                      {r.old && r.new && r.status !== "tetap" && <div className="text-[10px] text-slate-400 mt-0.5">kemiripan {Math.round(r.similarity * 100)}%</div>}
-                    </td>
-                    <td className="p-3 text-slate-600 space-y-1">
-                      {r.implications.map((t, i) => <div key={i}>• {t}</div>)}
-                      {notes[r.key] && <div className="text-indigo-700"><span className="text-[9px] font-bold uppercase mr-1">AI · informatif</span>{notes[r.key]}</div>}
-                    </td>
-                  </tr>
-                ))}
-                {rows.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-slate-500">Tidak ada narasi untuk dibandingkan.</td></tr>}
+                {rows.map((r) => {
+                  const cat = (r.categories || []).filter((c) => !GENERIC_CATEGORIES.has(c)).join(", ");
+                  return (
+                    <tr key={r.key} data-status={r.status}>
+                      <td className={TD}>{unitCell(r.old)}</td>
+                      <td className={`${TD} leading-relaxed whitespace-pre-wrap`}>
+                        {r.old ? (r.parts ? r.parts.filter((p) => !p.added).map((p, i) => p.removed ? <mark key={i} className="bg-rose-100 text-rose-800 line-through rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>)
+                          : r.status === "dihapus" ? <mark className="bg-rose-100 text-rose-800 line-through rounded px-0.5">{r.old.text}</mark> : r.old.text) : <span className="text-rs-400">-</span>}
+                      </td>
+                      <td className={TD}>{unitCell(r.new)}</td>
+                      <td className={`${TD} leading-relaxed whitespace-pre-wrap`}>
+                        {r.new ? (r.parts ? r.parts.filter((p) => !p.removed).map((p, i) => p.added ? <mark key={i} className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{p.value}</mark> : <span key={i}>{p.value}</span>)
+                          : r.status === "baru" ? <mark className="bg-emerald-100 text-emerald-800 font-semibold rounded px-0.5">{r.new.text}</mark> : r.new.text) : <span className="text-rs-400">-</span>}
+                      </td>
+                      <td className={`${TD} leading-relaxed`}>
+                        <div><b className={TONE[r.status]}>{LABEL[r.status]}</b>{cat ? <span className="text-rs-500">{" · "}{cat}</span> : null}</div>
+                        <div className="mt-1 space-y-1.5 text-rs-700">
+                          {r.implications.map((t, i) => <p key={i}>{t}</p>)}
+                          {notes[r.key] && <p className="text-indigo-700"><span className="text-[9px] font-bold uppercase mr-1">AI · informatif</span>{notes[r.key]}</p>}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {rows.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-rs-500">{(res.rows.length > 0 && onlyChanged) ? "Tidak ada perbedaan: semua narasi sama. Hilangkan centang \"Sembunyikan yang tetap\" untuk melihat semuanya." : "Tidak ada narasi untuk dibandingkan."}</td></tr>}
               </tbody>
             </table>
           )}
         </div>
-        <div className="px-6 py-2.5 bg-slate-100 text-[11px] italic text-slate-500">
+        <div className="px-6 py-2.5 bg-rs-100 border-t border-rs-200 text-[11px] italic text-rs-500">
           {noteErr ? <b className="text-rose-600 not-italic mr-2">{noteErr}</b> : null}
           Kolom Implikasi bersifat informatif untuk membantu membaca perubahan — bukan nasihat hukum. Catatan AI dapat keliru; selalu verifikasi dengan dokumen asli.
         </div>

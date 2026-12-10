@@ -11,7 +11,7 @@ import { diffWordsWithSpace } from "diff";
 // Kolom Implikasi diisi analisis berbasis aturan (angka, tenggat, kewajiban/larangan, negasi, para pihak) yang
 // bisa diperiksa; AI boleh menambah catatan, ditampilkan terpisah dan berlabel informatif.
 //
-// Modul ini murni dan dipakai di server (endpoint) maupun klien. Uji: scripts/narrative-compare-test.ts.
+// Tambahan (matriks gaya JDIH): (a) paragraf Pembukaan (judul, nama pihak, alamat, telepon) digabung menjadi SATU baris\n// "Identitas Dokumen"; (b) narasi yang tersisa di "celah" yang sama antara dua pasangan yang urutannya terjaga\n// dipasangkan dengan ambang lebih longgar, sehingga ketentuan yang ditulis ulang tampil sebagai satu baris "Diubah",\n// bukan "Dihapus + Baru"; (c) implikasi berisi kalimat spesifik (nominal, tanggal, jangka waktu, nama pihak).\n//\n// Modul ini murni dan dipakai di server (endpoint) maupun klien. Uji: scripts/narrative-compare-test.ts.
 
 export interface NarrativeUnit { id: string; label: string; heading?: string; text: string; order: number }
 export type NarrativeStatus = "tetap" | "pindah" | "diubah" | "baru" | "dihapus";
@@ -68,6 +68,29 @@ export function unitsFromClauses(clauses: { title: string; text: string }[], opt
   if (opts.preamble) push("Pembukaan", undefined, opts.preamble);
   clauses.forEach((c, i) => push(`Pasal ${i + 1}`, c.title || undefined, c.text));
   return out;
+}
+
+export const PREAMBLE_LABEL = "Pembukaan";
+export const IDENTITY_HEADING = "Identitas Dokumen";
+/**
+ * Paragraf Pembukaan (sebelum Pasal pertama: judul, nomor, nama pihak, alamat, telepon) digabung menjadi SATU narasi
+ * berjudul "Identitas Dokumen", supaya tidak muncul puluhan baris pendek yang dipasangkan sendiri-sendiri.
+ * Dokumen yang seluruhnya berlabel Pembukaan (tanpa Pasal) tidak digabung agar tidak menjadi satu baris raksasa.
+ */
+export function mergePreamble(units: NarrativeUnit[]): NarrativeUnit[] {
+  // Blok identitas = deretan awal yang berlabel Pembukaan.
+  let n = 0;
+  while (n < units.length && units[n].label === PREAMBLE_LABEL && units[n].heading !== IDENTITY_HEADING) n++;
+  // Tidak ada Pasal yang terdeteksi (semua berlabel Pembukaan): hanya baris-baris pendek di awal (judul, nomor, nama
+  // pihak, alamat, telepon) yang digabung; paragraf isi pertama menghentikan penggabungan.
+  if (n === units.length) {
+    n = 0;
+    while (n < units.length && units[n].text.length <= 120 && !/[.;:]\s*$/.test(units[n].text)) n++;
+  }
+  if (n < 2) return units;
+  const pre = units.slice(0, n);
+  const merged: NarrativeUnit = { id: pre[0].id, label: PREAMBLE_LABEL, heading: IDENTITY_HEADING, text: pre.map((u) => u.text).join("\n"), order: pre[0].order };
+  return [merged, ...units.slice(n)];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -131,6 +154,29 @@ const PAYMENT_RE = /\b(pembayaran|biaya|nilai kontrak|tarif|invoice|pembiayaan|p
 const LIABILITY_RE = /\b(tanggung jawab|ganti rugi|liabilitas|pertanggungjawaban|liability|indemnif)\b/i;
 const TERMINATION_RE = /\b(pengakhiran|mengakhiri|pemutusan|berakhirnya|terminasi|termination|terminate)\b/i;
 
+const MONEY_RE = /\b(?:rp\.?|idr|usd|us\$)\s*[\d.,]+(?:\s*(?:juta|miliar|milyar|ribu|triliun))?/gi;
+const DATE_RE = /\b\d{1,2}\s+(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|january|february|march|may|june|july|august|october|december)\s+\d{4}\b|\b\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}\b/gi;
+const SPAN_RE = /\b\d+(?:\s*\([^)]{1,40}\))?\s*(?:hari kerja|hari kalender|hari|minggu|bulan|tahun|jam|working days?|business days?|days?|weeks?|months?|years?)\b/gi;
+const ENTITY_RE = /\b(?:PT|CV|UD|PD|Yayasan|Koperasi|Perum|Persero)\.?\s+[A-Z][\p{L}\p{N}&.\-]*(?:\s+[A-Z][\p{L}\p{N}&.\-]*){0,4}/gu;
+
+const VERSION_RE = /\bv(?:ersi)?\.?\s*\d+(?:\.\d+)*\b/gi;
+const DOCNO_RE = /\b\d{1,5}\/[A-Za-z0-9][A-Za-z0-9\/.\-]*/g;
+const isDateLike = (x: string) => /^\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}$/.test(x);
+const clean = (x: string) => x.replace(/\s+/g, " ").replace(/[.,;:]+$/, "").trim().toLowerCase();
+/** Nilai yang hanya ada di lama (removed) dan hanya ada di baru (added) menurut pola `re`. */
+function tokenDiff(o: string, n: string, re: RegExp): { removed: string[]; added: string[] } {
+  const grab = (t: string) => (t.match(re) || []).map(clean).filter(Boolean);
+  const a = grab(o), b = grab(n);
+  const left = [...b];
+  const removed: string[] = [];
+  for (const x of a) { const i = left.indexOf(x); if (i >= 0) left.splice(i, 1); else removed.push(x); }
+  const rem = [...a];
+  const added: string[] = [];
+  for (const x of b) { const i = rem.indexOf(x); if (i >= 0) rem.splice(i, 1); else added.push(x); }
+  return { removed, added };
+}
+const showList = (a: string[]) => (a.length ? a.join(", ") : "—");
+
 function listOf(re: RegExp, s: string): string[] { return (s.match(re) || []).map((x) => x.trim().toLowerCase()); }
 
 /**
@@ -155,17 +201,17 @@ export function categorizeChange(oldText: string | undefined, newText: string | 
   return out;
 }
 
-export function ruleImplications(oldText: string | undefined, newText: string | undefined, status: NarrativeStatus, renumbered: boolean): string[] {
+export function ruleImplications(oldText: string | undefined, newText: string | undefined, status: NarrativeStatus, renumbered: boolean, identity = false): string[] {
   const out: string[] = [];
   if (status === "baru" && newText) {
-    out.push("Narasi baru: menambah ketentuan yang sebelumnya tidak ada.");
+    out.push(identity ? "Identitas dokumen hanya ada di dokumen ini." : "Klausul baru: menambah ketentuan yang tidak ada di dokumen pembanding.");
     if (PROHIBITION.test(newText)) out.push("Menambah LARANGAN baru bagi pihak terkait.");
     else if (OBLIGATION.test(newText)) out.push("Menambah KEWAJIBAN baru bagi pihak terkait.");
     else if (PERMISSION.test(newText)) out.push("Menambah HAK/kewenangan baru.");
     return out;
   }
   if (status === "dihapus" && oldText) {
-    out.push("Narasi dihapus: ketentuan ini tidak berlaku lagi di dokumen baru.");
+    out.push(identity ? "Identitas dokumen hanya ada di dokumen pembanding." : "Klausul dihapus: ketentuan di dokumen pembanding ini tidak ada lagi di dokumen ini.");
     if (PROHIBITION.test(oldText)) out.push("Larangan yang sebelumnya ada menjadi hilang.");
     else if (OBLIGATION.test(oldText)) out.push("Kewajiban yang sebelumnya ada menjadi hilang.");
     else if (PERMISSION.test(oldText)) out.push("Hak/kewenangan yang sebelumnya ada menjadi hilang.");
@@ -178,9 +224,23 @@ export function ruleImplications(oldText: string | undefined, newText: string | 
   }
   // diubah
   const o = oldText || "", n = newText || "";
-  const oNum = listOf(NUM_RE, o), nNum = listOf(NUM_RE, n);
-  const removedNum = oNum.filter((x) => !nNum.includes(x)), addedNum = nNum.filter((x) => !oNum.includes(x));
-  if (removedNum.length || addedNum.length) out.push(`Angka/nilai/jangka waktu berubah: ${removedNum.join(", ") || "—"} → ${addedNum.join(", ") || "—"}. Dapat memengaruhi besaran kewajiban atau tenggat.`);
+  // Perubahan spesifik yang bisa diperiksa: nominal, tanggal, jangka waktu/tenggat, nama pihak.
+  const money = tokenDiff(o, n, MONEY_RE), dates = tokenDiff(o, n, DATE_RE), spans = tokenDiff(o, n, SPAN_RE), ents = tokenDiff(o, n, ENTITY_RE);
+  const any = (d: { removed: string[]; added: string[] }) => d.removed.length > 0 || d.added.length > 0;
+  if (any(money)) out.push(`Nominal berubah: ${showList(money.removed)} → ${showList(money.added)}. Memengaruhi besaran kewajiban pembayaran.`);
+  if (any(dates)) out.push(`Tanggal berubah: ${showList(dates.removed)} → ${showList(dates.added)}. Periksa dampaknya pada tenggat dan masa berlaku.`);
+  if (any(spans)) out.push(`Jangka waktu/tenggat berubah: ${showList(spans.removed)} → ${showList(spans.added)}.`);
+  const docno = tokenDiff(o, n, DOCNO_RE);
+  docno.removed = docno.removed.filter((x) => !isDateLike(x)); docno.added = docno.added.filter((x) => !isDateLike(x));
+  if (any(docno)) out.push(`Nomor dokumen berubah: ${showList(docno.removed)} → ${showList(docno.added)}.`);
+  const ver = tokenDiff(o, n, VERSION_RE);
+  if (any(ver)) out.push(`Versi berubah: ${showList(ver.removed)} → ${showList(ver.added)}.`);
+  if (any(ents)) out.push(`Nama pihak berubah: ${showList(ents.removed)} → ${showList(ents.added)}. Pastikan pihak yang terikat sudah benar.`);
+  if (!out.length) {
+    const oNum = listOf(NUM_RE, o), nNum = listOf(NUM_RE, n);
+    const removedNum = oNum.filter((x) => !nNum.includes(x)), addedNum = nNum.filter((x) => !oNum.includes(x));
+    if (removedNum.length || addedNum.length) out.push(`Angka/nilai berubah: ${removedNum.join(", ") || "—"} → ${addedNum.join(", ") || "—"}.`);
+  }
   const had = (re: RegExp, s: string) => re.test(s);
   if (had(PROHIBITION, o) !== had(PROHIBITION, n)) out.push(had(PROHIBITION, n) ? "Ketentuan berubah menjadi LARANGAN." : "Larangan dihapus/dilonggarkan.");
   else if (had(OBLIGATION, o) !== had(OBLIGATION, n)) out.push(had(OBLIGATION, n) ? "Ketentuan berubah menjadi KEWAJIBAN (lebih mengikat)." : "Kata kewajiban dihapus — ketentuan bisa menjadi tidak mengikat.");
@@ -188,7 +248,7 @@ export function ruleImplications(oldText: string | undefined, newText: string | 
   if ((o.match(NEGATION) || []).length !== (n.match(NEGATION) || []).length) out.push("Jumlah kata negasi (tidak/bukan/tanpa) berubah — makna bisa terbalik; periksa teliti.");
   const oP = listOf(PARTY_RE, o).join("|"), nP = listOf(PARTY_RE, n).join("|");
   if (oP !== nP) out.push("Pihak yang disebut dalam narasi berubah — hak/kewajiban bisa berpindah ke pihak lain.");
-  if (!out.length) out.push("Perubahan redaksional; tidak terdeteksi perubahan angka, kewajiban/larangan, negasi, atau pihak.");
+  if (!out.length) out.push(identity ? "Identitas dokumen berubah (judul, nama pihak, alamat, atau kontak) — pastikan data para pihak sudah benar." : "Perubahan redaksional; tidak terdeteksi perubahan angka, kewajiban/larangan, negasi, atau pihak.");
   if (renumbered) out.push("Nomor pasal juga berubah.");
   return out;
 }
@@ -196,8 +256,10 @@ export function ruleImplications(oldText: string | undefined, newText: string | 
 // ---------------------------------------------------------------------------------------------------------------
 // Perbandingan
 // ---------------------------------------------------------------------------------------------------------------
-export function compareNarratives(oldUnits: NarrativeUnit[], newUnits: NarrativeUnit[], opts: { threshold?: number } = {}): NarrativeComparison {
+export function compareNarratives(oldInput: NarrativeUnit[], newInput: NarrativeUnit[], opts: { threshold?: number; gapThreshold?: number } = {}): NarrativeComparison {
+  const oldUnits = mergePreamble(oldInput), newUnits = mergePreamble(newInput);
   const threshold = opts.threshold ?? 0.55;
+  const gapThreshold = opts.gapThreshold ?? 0.25;
   const pairOfNew = new Map<number, { oi: number; sim: number }>();
   const usedOld = new Set<number>();
   // 1. Narasi identik (setelah normalisasi). Bila ada beberapa kandidat, pilih yang posisinya paling dekat.
@@ -225,6 +287,44 @@ export function compareNarratives(oldUnits: NarrativeUnit[], newUnits: Narrative
     if (usedOld.has(c.oi) || pairOfNew.has(c.ni)) continue;
     usedOld.add(c.oi); pairOfNew.set(c.ni, { oi: c.oi, sim: c.sim });
   }
+  // 2b. Identitas Dokumen: dua blok identitas yang belum berpasangan selalu dipasangkan (satu baris, bukan hapus + baru).
+  {
+    const oi = oldUnits.findIndex((u, i) => u.heading === IDENTITY_HEADING && !usedOld.has(i));
+    const ni = newUnits.findIndex((u, i) => u.heading === IDENTITY_HEADING && !pairOfNew.has(i));
+    if (oi >= 0 && ni >= 0) { usedOld.add(oi); pairOfNew.set(ni, { oi, sim: narrativeSimilarity(oldUnits[oi].text, newUnits[ni].text) }); }
+  }
+  // 2c. Narasi yang tersisa di "celah" yang sama (di antara dua pasangan yang urutannya terjaga) dipasangkan dengan
+  //     ambang lebih longgar: ketentuan yang ditulis ulang tampil sebagai SATU baris "Diubah", bukan "Dihapus + Baru".
+  //     Pasangan satu celah dijaga tidak bersilangan, jadi tidak pernah menciptakan status "pindah". Judul pasal yang sama
+  //     (atau nomor pasal yang sama) memperlonggar ambang. Celah yang terlalu besar dilewati agar waktu hitung tetap terkendali.
+  {
+    const sorted = [...pairOfNew.keys()].sort((a, b) => a - b);
+    const kept = lisMembers(sorted.map((ni) => pairOfNew.get(ni)!.oi));
+    const anchors = [{ ni: -1, oi: -1 }, ...sorted.filter((_, i) => kept.has(i)).map((ni) => ({ ni, oi: pairOfNew.get(ni)!.oi })), { ni: newUnits.length, oi: oldUnits.length }];
+    const normHead = (h?: string) => (h ? normalizeNarrative(h) : "");
+    for (let g = 0; g < anchors.length - 1; g++) {
+      const a = anchors[g], b = anchors[g + 1];
+      const freeNew: number[] = [], freeOld: number[] = [];
+      for (let ni = a.ni + 1; ni < b.ni; ni++) if (!pairOfNew.has(ni)) freeNew.push(ni);
+      for (let oi = a.oi + 1; oi < b.oi; oi++) if (!usedOld.has(oi)) freeOld.push(oi);
+      if (!freeNew.length || !freeOld.length || freeNew.length * freeOld.length > 40000) continue;
+      const gc: { oi: number; ni: number; sim: number; score: number }[] = [];
+      for (const ni of freeNew) for (const oi of freeOld) {
+        const o = oldUnits[oi], n = newUnits[ni];
+        const sim = narrativeSimilarity(o.text, n.text);
+        const sameLabel = o.label === n.label, sameHead = !!normHead(o.heading) && normHead(o.heading) === normHead(n.heading);
+        if (sim >= gapThreshold || (sameHead && sim >= 0.12) || (sameLabel && sim >= 0.22)) gc.push({ oi, ni, sim, score: sim + (sameLabel ? 0.1 : 0) + (sameHead ? 0.15 : 0) });
+      }
+      gc.sort((x, y) => y.score - x.score);
+      const chosen: { oi: number; ni: number }[] = [];
+      for (const c of gc) {
+        if (usedOld.has(c.oi) || pairOfNew.has(c.ni)) continue;
+        if (chosen.some((k) => (k.ni - c.ni) * (k.oi - c.oi) < 0)) continue; // bersilangan → akan terbaca "pindah"
+        chosen.push({ oi: c.oi, ni: c.ni });
+        usedOld.add(c.oi); pairOfNew.set(c.ni, { oi: c.oi, sim: c.sim });
+      }
+    }
+  }
   // 3. Pindah = pasangan di luar subbarisan naik terpanjang (urutan relatif berubah).
   const pairedNew = [...pairOfNew.keys()].sort((a, b) => a - b);
   const keep = lisMembers(pairedNew.map((ni) => pairOfNew.get(ni)!.oi));
@@ -234,7 +334,7 @@ export function compareNarratives(oldUnits: NarrativeUnit[], newUnits: Narrative
   const mkRow = (status: NarrativeStatus, o: NarrativeUnit | undefined, n: NarrativeUnit | undefined, sim: number): NarrativeRow => {
     const renumbered = !!(o && n && o.label !== n.label);
     const parts = status === "diubah" && o && n ? (diffWordsWithSpace(o.text, n.text) as DiffPart[]).map((p) => ({ value: p.value, added: p.added || undefined, removed: p.removed || undefined })) : undefined;
-    return { key: `${o?.id || "-"}:${n?.id || "-"}`, status, old: o, new: n, similarity: Math.round(sim * 100) / 100, renumbered, parts, implications: ruleImplications(o?.text, n?.text, status, renumbered), categories: categorizeChange(o?.text, n?.text, status) };
+    return { key: `${o?.id || "-"}:${n?.id || "-"}`, status, old: o, new: n, similarity: Math.round(sim * 100) / 100, renumbered, parts, implications: ruleImplications(o?.text, n?.text, status, renumbered, o?.heading === IDENTITY_HEADING || n?.heading === IDENTITY_HEADING), categories: categorizeChange(o?.text, n?.text, status) };
   };
   // Baris dihapus disisipkan setelah baris yang memuat narasi lama sebelumnya (supaya tetap dekat konteksnya).
   const deletedAfter = new Map<number, number[]>(); // oi pasangan sebelumnya → daftar oi dihapus

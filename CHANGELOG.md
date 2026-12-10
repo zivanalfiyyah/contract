@@ -1,5 +1,21 @@
 # Changelog & Panduan Migrasi
 
+## [Unreleased #38] — Matriks Sandingan gaya JDIH: Identitas Dokumen, "Diubah" satu baris, implikasi spesifik
+
+### Perubahan
+- **Identitas Dokumen satu baris**: paragraf Pembukaan (judul, nomor, nama pihak, alamat, telepon) digabung menjadi satu baris; tidak lagi puluhan baris pendek berlabel "Pembukaan". Dua blok identitas selalu dipasangkan (Diubah/Tetap), tidak pernah "Dihapus + Baru". Dokumen tanpa Pasal tidak digabung.
+- **Ketentuan ditulis ulang = satu baris "Diubah"**: narasi yang tersisa di celah yang sama antara dua pasangan yang urutannya terjaga kini dipasangkan dengan ambang lebih longgar (judul pasal sama ≥ 0,12; nomor pasal sama ≥ 0,22; lainnya ≥ 0,25). Pasangan tidak bersilangan, jadi tidak menimbulkan status "Pindah" palsu. Isi tak berhubungan dengan judul berbeda tetap "Dihapus + Klausul Baru".
+- **Implikasi spesifik**: nominal (Rp), tanggal, jangka waktu/tenggat, dan nama pihak (PT/CV/dll.) yang berubah disebut apa adanya (mis. "Nominal berubah: rp 10.000.000 → rp 12.500.000"). Angka umum hanya dipakai bila tidak ada yang spesifik.
+- **Perbaikan keterbacaan**: tabel diberi kelas `plain-table` (sebelumnya CSS tabel global membuat header transparan dan teks pucat) dan memakai palet asli `rs-*`. Palet `slate-*` aplikasi ini terbalik (slate-900 = putih, slate-700/800 = abu pucat), itu sebabnya teks kolom Pasal tidak terlihat.
+- **Identitas Dokumen lebih tahan**: bila tidak ada Pasal yang terdeteksi (semua berlabel Pembukaan), baris pendek di awal dokumen tetap digabung; paragraf isi pertama menghentikan penggabungan.
+- **Implikasi**: nomor dokumen (mis. 173/PKS-… → 174/PKS-…) dan versi (— → v2) disebut spesifik.
+- **Tampilan**: lima kolom (Pasal/Ayat Pembanding, Teks Pembanding, Pasal/Ayat Dokumen Ini, Teks Dokumen Ini, **Status & Implikasi** digabung); baris putih dengan teks jelas; "Sembunyikan yang tetap" aktif secara bawaan; label "Narasi Baru" → "Klausul Baru", "Pindah Urutan" → "Pindah".
+
+### Teknis
+- `src/narrative-compare.ts`: `mergePreamble`, pass 2b (identitas) dan 2c (celah), `ruleImplications(..., identity)`. Respons API `POST /api/compare/narrative` tidak berubah bentuk.
+- `src/NarrativeCompareModal.tsx`: tabel 5 kolom.
+- Uji: `npx tsx scripts/narrative-compare-test.ts` (tambah 15 kasus baru).
+
 ## [Unreleased #37] — Penggabungan markup eksternal tahan beda spasi + "Coba gabung lagi"
 
 ### Perbaikan

@@ -5058,7 +5058,10 @@ function LegalSigningPanel({ contract: lc, currentUser, canManage = true, onChan
           </button>
         </div>
       )}
-      {mode === "digital" && <DigitalSigningSection contract={lc} currentUser={currentUser} canManage={canManage && !received} onChanged={onChanged} notify={notify} onBack={!digital ? () => setChoice(null) : undefined} />}
+      {/* JANGAN kunci dengan `!received`: pada TTD digital, server (dsFinalize) mengisi signingReceipt OTOMATIS begitu
+          semua penanda tangan selesai, sehingga tombol "Terbitkan Dokumen TTD Digital → Arsip" ikut hilang. `received` hanya
+          relevan untuk jalur TTD basah. Untuk digital, kunci baru setelah dokumen benar-benar diterbitkan (finalizedAt). */}
+      {mode === "digital" && <DigitalSigningSection contract={lc} currentUser={currentUser} canManage={canManage && !lc.digitalSigning?.finalizedAt} onChanged={onChanged} notify={notify} onBack={!digital ? () => setChoice(null) : undefined} />}
 
       {mode === "wet" && (
         <>

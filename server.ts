@@ -5639,8 +5639,15 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
       const digitalArr = await digitalSigningImages(contract);
       const sigInputs = digitalSigningSignatureInputs(contract);
       if (sigInputs.length && digitalArr.some(Boolean)) {
-        const copies: 1 | 2 = contract.signatureFormat === "dua_rangkap" ? 2 : 1;
-        const meterai = !!contract.showMeteraiPlaceholder;
+        // Rangkap & meterai HARUS mengikuti dokumen yang sudah dipilih lewat Tata Letak Word (disimpan di
+        // contract.copies + blok TTD di dalam .docx), BUKAN contract.signatureFormat — field itu hanya dipakai
+        // alur template non-Word dan kosong untuk dokumen Word, sehingga dulu dua rangkap selalu turun jadi
+        // "Rangkap tunggal" begitu TTD digital diterbitkan. Urutan: isi dokumen → contract.copies → signatureFormat.
+        const hasCopyState = Array.isArray(contract.copies) && contract.copies.length > 0;
+        const cs = hasCopyState ? copyStateOf(contract) : null;
+        const docIsTwo = await hasTwoCopies(loaded.buf).catch(() => false);
+        const copies: 1 | 2 = docIsTwo || cs?.copies === 2 || (!cs && contract.signatureFormat === "dua_rangkap") ? 2 : 1;
+        const meterai = cs ? cs.meterai : !!contract.showMeteraiPlaceholder;
         const signedDocx = await patchLayout(loaded.buf, { ttd: { signatures: sigInputs, options: { copies, meterai }, digital: digitalArr } });
         loaded = { ...loaded, buf: await refreshTailExact(signedDocx) };
         embeddedInBody = true;
@@ -5660,32 +5667,34 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
   }
   if (!loaded.isPdf) return res.status(400).json({ error: "Dokumen berformat Word/gambar — ekspor ke PDF dulu agar tanda tangan bisa ditempel, atau pakai TTD basah." });
   const doc = await PDFDocument.load(loaded.buf);
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const W = 595.28, H = 841.89, M = 56;
-  let page = doc.addPage([W, H]);
-  const t = (txt: string, x: number, y: number, size = 10, f = font) => page.drawText(sanitizeForStandardFont(txt), { x, y, size, font: f, color: rgb(0.1, 0.1, 0.1) });
-  t("LEMBAR BUKTI TANDA TANGAN DIGITAL", M, H - M - 10, 14, bold);
-  t(`${contract.contractNumber} - ${contract.title}`.slice(0, 95), M, H - M - 30, 9);
-  t(embeddedInBody
-    ? "Tanda tangan sudah disisipkan pada area tanda tangan di badan dokumen. Halaman ini adalah bukti/metadata tambahan:"
-    : "Rangkap 1 - ditandatangani secara elektronik oleh para pihak berikut:", M, H - M - 46, 9);
-  let y = H - M - 80;
-  for (const sg of ds.signers.slice().sort((a, b) => a.party - b.party)) {
-    if (y < 190) { page = doc.addPage([W, H]); y = H - M - 20; }
-    t(`${sg.role}${sg.kind === "external" ? " (eksternal)" : " (internal)"}`, M, y, 9, bold);
-    const buf = await dsReadImage(sg);
-    if (buf) {
-      try {
-        const img = sg.imageKey?.endsWith(".png") || sg.imageUrl?.endsWith(".png") ? await doc.embedPng(buf) : await doc.embedJpg(buf).catch(() => doc.embedPng(buf));
-        const scale = Math.min(180 / img.width, 70 / img.height, 1);
-        page.drawImage(img, { x: M, y: y - 12 - img.height * scale, width: img.width * scale, height: img.height * scale });
-      } catch { t("[gambar tanda tangan tidak dapat dibaca]", M, y - 30, 8); }
+  // Tanda tangan sudah ada di badan dokumen → tidak ada lembar bukti terpisah. Lembar ini hanya dibuat sebagai
+  // cadangan bila tanda tangan tidak bisa disisipkan (mis. sumber PDF/non-Word), supaya tanda tangan tetap terlihat.
+  if (!embeddedInBody) {
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+    const W = 595.28, H = 841.89, M = 56;
+    let page = doc.addPage([W, H]);
+    const t = (txt: string, x: number, y: number, size = 10, f = font) => page.drawText(sanitizeForStandardFont(txt), { x, y, size, font: f, color: rgb(0.1, 0.1, 0.1) });
+    t("LEMBAR BUKTI TANDA TANGAN DIGITAL", M, H - M - 10, 14, bold);
+    t(`${contract.contractNumber} - ${contract.title}`.slice(0, 95), M, H - M - 30, 9);
+    t("Rangkap 1 - ditandatangani secara elektronik oleh para pihak berikut:", M, H - M - 46, 9);
+    let y = H - M - 80;
+    for (const sg of ds.signers.slice().sort((a, b) => a.party - b.party)) {
+      if (y < 190) { page = doc.addPage([W, H]); y = H - M - 20; }
+      t(`${sg.role}${sg.kind === "external" ? " (eksternal)" : " (internal)"}`, M, y, 9, bold);
+      const buf = await dsReadImage(sg);
+      if (buf) {
+        try {
+          const img = sg.imageKey?.endsWith(".png") || sg.imageUrl?.endsWith(".png") ? await doc.embedPng(buf) : await doc.embedJpg(buf).catch(() => doc.embedPng(buf));
+          const scale = Math.min(180 / img.width, 70 / img.height, 1);
+          page.drawImage(img, { x: M, y: y - 12 - img.height * scale, width: img.width * scale, height: img.height * scale });
+        } catch { t("[gambar tanda tangan tidak dapat dibaca]", M, y - 30, 8); }
+      }
+      t(sg.name, M, y - 100, 10, bold);
+      if (sg.title) t(sg.title, M, y - 113, 9);
+      t(`Ditandatangani: ${sg.signedAt ? new Date(sg.signedAt).toLocaleString("id-ID") : "-"} (${sg.method === "draw" ? "digambar" : "unggah gambar"})`, M, y - 126, 8);
+      y -= 150;
     }
-    t(sg.name, M, y - 100, 10, bold);
-    if (sg.title) t(sg.title, M, y - 113, 9);
-    t(`Ditandatangani: ${sg.signedAt ? new Date(sg.signedAt).toLocaleString("id-ID") : "-"} (${sg.method === "draw" ? "digambar" : "unggah gambar"})`, M, y - 126, 8);
-    y -= 150;
   }
   const out = Buffer.from(await doc.save());
   const proofHash = sha256(out);

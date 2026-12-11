@@ -77,6 +77,18 @@
   </div>
   <div class="hint">Terjemahan memakai AI dan bisa memakan waktu beberapa saat.</div>
 
+  <h4>Terjemahkan dokumen (AI)</h4>
+  <div id="trBox">
+    <select id="trMode">
+      <option value="en">Terjemahan saja</option>
+      <option value="bilingual-side">Dwibahasa berdampingan (kiri-kanan)</option>
+      <option value="bilingual-stacked">Dwibahasa berurutan (atas-bawah)</option>
+    </select>
+    <button class="go" id="trGo" disabled>Terjemahkan</button>
+    <div class="hint" id="trInfo">Memuat…</div>
+  </div>
+  <div class="hint">Hasilnya menjadi <b>versi dokumen baru</b>; versi sebelumnya diarsipkan dan tidak diubah. Maksimal 2 kali per dokumen. Pastikan perubahan terakhir di editor sudah tersimpan sebelum menerjemahkan.</div>
+
   <h4>Kop &amp; tanda tangan</h4>
   <div id="layout"></div>
   <div class="hint">Perubahan tata letak memuat ulang dokumen.</div>

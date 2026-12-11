@@ -55,7 +55,8 @@ import {
   type ReviewCommentAnchor as DcsReviewCommentAnchor,
 } from "./dcs/repo.js";
 import { ai, isGeminiConfigured, parseAiJson, aiErrorResponse } from "./ai-client.js";
-import { reserveTranslateSlot, releaseTranslateSlot, confirmTranslateSlot, TRANSLATE_MAX_USES } from "./translate-quota.js";
+import { reserveTranslateSlot, releaseTranslateSlot, confirmTranslateSlot, effectiveTranslateUsage, TRANSLATE_MAX_USES } from "./translate-quota.js";
+import { translateGate, isTranslateReviewStatus, type TranslateGateResult } from "./translate-gate.js";
 import { renderMask, validateMask, suggestDocTypeCode } from "./numbering-utils.js";
 import { DEFAULT_OPERATOR_GROUPS, sanitizeOperatorGroups } from "./operatorDefaults.js";
 import {
@@ -7336,8 +7337,9 @@ async function panelProxy(req: express.Request, res: express.Response) {
   const user = (db.users as any[]).find((u) => u.id === claims.userId && u.tenantId === claims.tenantId);
   if (!user) return res.status(401).json({ error: "Pengguna tidak ditemukan." });
   const action = req.params.action || "";
-  if (action && !["layout", "language"].includes(action)) return res.status(404).json({ error: "Aksi tidak dikenal." });
-  const target = `http://127.0.0.1:${PORT}/api/contracts/${encodeURIComponent(claims.contractId)}/${action === "language" ? "word-language" : "word-layout"}`;
+  if (action && !["layout", "language", "translate", "translate-info"].includes(action)) return res.status(404).json({ error: "Aksi tidak dikenal." });
+  const targetPath = action === "language" ? "word-language" : action === "translate" ? "translate" : action === "translate-info" ? "translate-info" : "word-layout";
+  const target = `http://127.0.0.1:${PORT}/api/contracts/${encodeURIComponent(claims.contractId)}/${targetPath}`;
   const isPost = req.method === "POST";
   try {
     const r = await fetch(target, {
@@ -10366,7 +10368,13 @@ app.delete("/api/contracts/:id/comments/:cid", requireAuth, (req: AuthedRequest,
 // field kontrak sensitif lain yang dibocorkan.
 
 // Aktifkan/putar token review eksternal (authed). Hanya sebelum FullyApproved.
-app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("review.send_external"), (req: AuthedRequest, res) => {
+/** Usulan coret/ganti internal yang belum diputuskan (kontrak template) — harus selesai sebelum dokumen dilihat pihak eksternal. */
+function openInternalSuggestions(db: any, contract: Contract): ClauseComment[] {
+  return ((db.clauseComments as ClauseComment[]) || []).filter((c) => c.contractId === contract.id
+    && !c.parentId && !c.external && !c.resolved && (c.kind === "strike" || c.kind === "replace") && (!c.status || c.status === "pending"));
+}
+
+function enableExternalReview(req: AuthedRequest, res: express.Response) {
   const db = loadDB();
   const tid = tenantOf(req);
   const contract = findOwnedContract(db, req, req.params.id);
@@ -10391,8 +10399,7 @@ app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("
   //    sekarang pihak eksternal akan melihat teks SEBELUM revisi. Jadi usulan itu wajib diterima/ditolak dulu.
   //  Komentar diskusi biasa tidak menghalangi (tetap internal, tidak pernah dikirim).
   if (openingNewRound && resolveDocumentSource(contract) !== "upload") {
-    const pendingInternal = ((db.clauseComments as ClauseComment[]) || []).filter((c) => c.contractId === contract.id
-      && !c.parentId && !c.external && !c.resolved && (c.kind === "strike" || c.kind === "replace") && (!c.status || c.status === "pending"));
+    const pendingInternal = openInternalSuggestions(db, contract);
     if (pendingInternal.length) {
       return res.status(409).json({
         code: "OPEN_INTERNAL_REVIEW",
@@ -10448,6 +10455,48 @@ app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("
   saveDB(db);
   if (openingNewRound) void ensureExternalBaseline(contract.id);
   res.json({ success: true, token: contract.externalReviewToken, expiresAt: contract.externalReviewExpiresAt, accessCode: contract.externalAccessCode, codeExpiresAt: contract.externalCodeExpiresAt || null, url: `${shareBaseUrl(req)}/?reviewToken=${contract.externalReviewToken}`, contract });
+}
+app.post("/api/contracts/:id/external-review/enable", requireAuth, requirePerm("review.send_external"), enableExternalReview);
+
+// Hasil revisi atas permintaan pihak eksternal biasanya WAJIB lewat Review Internal dulu (tombol "Ajukan Ulang ke Review Internal").
+// Jalur ini MELEWATI review internal dan langsung membuka ronde Review Pihak Kedua berikutnya (mis. perubahan kecil/redaksional).
+// Dibatasi izin yang sama dgn kirim/lewati review eksternal, WAJIB alasan, dan tercatat di audit + riwayat revisi.
+// Atomik: penutupan revisi, perpindahan status, dan pembukaan ronde terjadi dalam satu permintaan; semua pemeriksaan
+// yang bisa menolak dilakukan SEBELUM ada data yang diubah.
+app.post("/api/contracts/:id/external-review/resubmit", requireAuth, requirePerm("review.send_external"), (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Kontrak tidak ditemukan" });
+  if (contract.status !== "Draft" || contract.revisionStage !== "eksternal") {
+    return res.status(409).json({ error: "Jalur ini hanya untuk dokumen yang sedang direvisi atas permintaan pihak eksternal." });
+  }
+  if (contract.terminatesContractId) {
+    return res.status(409).json({ code: "TERMINATION_NO_EXTERNAL_REVIEW", error: "Surat Pengakhiran tidak melalui review eksternal." });
+  }
+  const reason = String(req.body?.reason || "").trim();
+  if (!reason) return res.status(400).json({ error: "Alasan wajib diisi untuk melewati review internal." });
+  if (resolveDocumentSource(contract) !== "upload") {
+    const pendingInternal = openInternalSuggestions(db, contract);
+    if (pendingInternal.length) {
+      return res.status(409).json({
+        code: "OPEN_INTERNAL_REVIEW",
+        error: `Masih ada ${pendingInternal.length} usulan coret/ganti internal yang belum diterima/ditolak. Putuskan dulu supaya pihak eksternal melihat hasil revisi terbaru.`,
+      });
+    }
+  }
+  const now = new Date().toISOString();
+  const open = (contract.revisionHistory || []).slice().reverse().find((r) => !r.resubmittedAt);
+  if (open) { open.resubmittedAt = now; open.resubmittedBy = req.user!.name; open.internalReviewSkipped = { reason: reason.slice(0, 500), by: req.user!.name }; }
+  contract.revisionStage = null;
+  contract.status = "ApprovedInternal"; // titik yang sama dgn setelah persetujuan internal; langsung dilanjutkan membuka ronde di bawah
+  contract.updatedAt = now;
+  pushAudit(db, req, {
+    contractId: contract.id, contractNumber: contract.contractNumber,
+    action: "Lewati Review Internal (Revisi Eksternal)",
+    details: `${req.user!.name} melewati review internal untuk hasil revisi eksternal dan mengajukannya kembali ke pihak kedua: ${reason.slice(0, 500)}`,
+  });
+  saveDB(db);
+  return enableExternalReview(req, res);
 });
 
 // Kedaluwarsakan kode akses sekarang (link tetap, tapi tamu tidak bisa masuk sampai kode baru dibuat).
@@ -10831,6 +10880,32 @@ function fixFixedPartyLabels(text: string | undefined, targetLang: "id" | "en"):
 // Kuota dijaga ATOMIK terhadap request bersamaan lewat pola reservasi (translate-quota.ts): slot
 // direservasi SINKRON (sebelum `await` proses AI dimulai), dikonfirmasi kalau berhasil, dilepas kalau
 // gagal. Lihat komentar di translate-quota.ts untuk penjelasan race condition yang diperbaiki.
+/** Kumpulkan data yang dibutuhkan translate-gate.ts (hanya membaca berkas bila status OnReview). */
+async function translateGateFor(db: any, contract: Contract): Promise<TranslateGateResult> {
+  if (!isTranslateReviewStatus(contract.status)) return translateGate({ status: contract.status });
+  const versions = uploadedDocumentVersions(db, contract);
+  const curVer = versions.find((v) => v.version === currentDocumentVersionNumber(contract, versions));
+  const hasDocx = curVer?.file?.format === "docx";
+  let trackedChanges = false;
+  if (hasDocx) {
+    try { trackedChanges = await hasTrackedChanges(await readStoredDocument(curVer!.file!, uploadDir)); }
+    catch { /* berkas tak terbaca: biarkan alur translate sendiri yang melaporkan errornya (kuota otomatis dilepas) */ }
+  }
+  return translateGate({ status: contract.status, pendingSuggestions: pendingSuggestionsOf(db, contract, "internal").length, trackedChanges, hasDocx });
+}
+
+// Info untuk UI/plugin: sisa kuota + apakah Translate boleh dipakai SEKARANG (beserta alasannya bila tidak).
+app.get("/api/contracts/:id/translate-info", requireAuth, requirePerm("contract.translate"), async (req: AuthedRequest, res) => {
+  const db = loadDB();
+  const contract = findOwnedContract(db, req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Contract not found" });
+  const used = effectiveTranslateUsage(contract);
+  const remaining = Math.max(0, TRANSLATE_MAX_USES - used);
+  const gate = await translateGateFor(db, contract);
+  const reason = !gate.ok ? gate.message : remaining <= 0 ? `Kuota translate untuk dokumen ini sudah habis (${used} dari ${TRANSLATE_MAX_USES} kali).` : null;
+  res.json({ used, max: TRANSLATE_MAX_USES, remaining, allowed: reason === null, reason, status: contract.status, sourceLanguage: contract.sourceLanguage === "en" ? "en" : "id" });
+});
+
 app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.translate"), async (req: AuthedRequest, res) => {
   const db = loadDB();
   const contract = findOwnedContract(db, req, req.params.id);
@@ -10839,14 +10914,11 @@ app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.tran
   if (isTemplate && (!contract.clauses || contract.clauses.length === 0)) {
     return res.status(400).json({ error: "Kontrak ini belum punya pasal untuk diterjemahkan." });
   }
-  // Hasil Translate sekarang SELALU menjadi VERSI DOKUMEN BARU (V.2) yang aktif & bisa diedit lewat
-  // ONLYOFFICE — baik utk kontrak Template maupun Upload (satu alur versioning yang sama, lihat
-  // materializeTemplateAsDocxVersion di atas). Ini aman dilakukan HANYA selagi kontrak masih Draft, sama
-  // seperti /convert-to-word & /word-language, supaya tidak mengganti dokumen aktif saat sedang direview/
-  // disetujui (approval/snapshot konten menempel ke versi dokumen yang sedang berjalan).
-  if (contract.status !== "Draft") {
-    return res.status(409).json({ error: "Translate (menghasilkan versi dokumen baru) hanya bisa dilakukan selagi kontrak berstatus Draft, supaya tidak mengganggu proses review/approval yang sedang berjalan." });
-  }
+  // Hasil Translate SELALU menjadi VERSI DOKUMEN BARU (V.2) yang aktif & bisa diedit lewat ONLYOFFICE — baik utk
+  // kontrak Template maupun Upload. Status yang boleh: Draft/revisi, Review Internal, dan Finalisasi (dgn syarat tak ada usulan
+  // yang belum diputuskan); Review Eksternal & tahap setelah persetujuan ditolak. Aturan lengkap: translate-gate.ts.
+  const gate = await translateGateFor(db, contract);
+  if (!gate.ok) return res.status(409).json({ error: gate.message, code: gate.code });
   // Mode hasil terjemahan — lihat template-docx.ts (DocLanguage/BilingualLayoutMode), dipakai juga oleh
   // fitur "Bahasa Dokumen Word" yang sudah berjalan. "en" = English Only. "bilingual-side" = dwibahasa
   // berdampingan (kolom kiri-kanan). "bilingual-stacked" = dwibahasa berurutan (ID lalu EN di bawahnya).
@@ -10935,7 +11007,16 @@ app.post("/api/contracts/:id/translate", requireAuth, requirePerm("contract.tran
       details: `${req.user!.name} menerjemahkan dokumen (${modeLabel}, ${from} → ${to}): Versi ${v1Version} diarsipkan, Versi ${ver.version} jadi versi aktif (pemakaian ke-${contract.translateUsageCount}/${TRANSLATE_MAX_USES}).`,
     });
     tracklogEvent(db, contract, req.user!.name, "translate", `Translate (${modeLabel}, ${from} → ${to}): Versi ${v1Version} diarsipkan (Track Changes & Tracklog aslinya tetap tersedia di versi itu), Versi ${ver.version} jadi versi aktif & bisa diedit lebih lanjut.`, ver.version);
+    // Translate saat tahap review (Review Internal / Finalisasi): isi dokumen berubah, jadi baseline reviewer yang BELUM memutuskan diambil ulang
+    // dari versi baru (kalau tidak, tombol "Disetujui" mereka terkunci CONTENT_CHANGED tanpa jalan keluar).
+    // Persetujuan yang sudah diberikan tidak diubah.
+    const duringReview = isTranslateReviewStatus(contract.status);
+    if (duringReview) for (const st of contract.approvalSteps || []) if (st.decision === "pending") st.baseline = undefined;
     saveDB(db);
+    if (duringReview) {
+      await ensureStepBaseline(contract.id);
+      emitReviewEvent(contract.id, "document-saved", { by: req.user!.name, translated: true });
+    }
     return res.json({ success: true, contract, version: ver, archivedVersion: v1Version });
   } catch (err) {
     // Kegagalan apa pun (AI, parsing, I/O, dsb) → reservasi DILEPAS, tidak pernah terhitung sebagai

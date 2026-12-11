@@ -6553,7 +6553,7 @@ export default function App() {
   // Modal bagikan link review eksternal (menggantikan window.prompt) — dipakai
   // bersama oleh Kontrak & DCS. url terisi setelah link dibuat (ditampilkan +
   // tombol salin, bukan prompt bawaan browser lagi).
-  const [shareLinkModal, setShareLinkModal] = useState<{ kind: "contract" | "dcs"; targetId: string; days: string; url: string; busy: boolean; newRound?: boolean; prevRound?: number; note?: string; code?: string; codeDays?: string; resultCode?: string; resultCodeExpiresAt?: string | null } | null>(null);
+  const [shareLinkModal, setShareLinkModal] = useState<{ kind: "contract" | "dcs"; targetId: string; days: string; url: string; busy: boolean; newRound?: boolean; prevRound?: number; note?: string; skipInternalReason?: string; code?: string; codeDays?: string; resultCode?: string; resultCodeExpiresAt?: string | null } | null>(null);
   // Wizard Tahap 2: sembunyikan field lanjutan (rangkap, meterai, bagi hasil)
   // di balik satu toggle supaya jalur umum tetap pendek & tidak membingungkan.
   const [showWizardAdvanced, setShowWizardAdvanced] = useState(false);
@@ -8267,13 +8267,13 @@ export default function App() {
     const days = Number(shareLinkModal.days);
     if (!Number.isFinite(days) || days <= 0) { showToast("Jumlah hari harus angka positif.", "warning"); return; }
     const endpoint = shareLinkModal.kind === "contract"
-      ? `/api/contracts/${shareLinkModal.targetId}/external-review/enable`
+      ? `/api/contracts/${shareLinkModal.targetId}/external-review/${shareLinkModal.skipInternalReason ? "resubmit" : "enable"}`
       : `/api/dcs/versions/${shareLinkModal.targetId}/external-review/enable`;
     setShareLinkModal((m) => (m ? { ...m, busy: true } : m));
     try {
       const res = await fetch(endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expiresInDays: days, ...(shareLinkModal.kind === "contract" ? { codeExpiresInDays: Number(shareLinkModal.codeDays) || 0 } : {}), ...(shareLinkModal.newRound ? { note: shareLinkModal.note || "" } : {}) }),
+        body: JSON.stringify({ expiresInDays: days, ...(shareLinkModal.kind === "contract" ? { codeExpiresInDays: Number(shareLinkModal.codeDays) || 0 } : {}), ...(shareLinkModal.newRound ? { note: shareLinkModal.note || "" } : {}), ...(shareLinkModal.skipInternalReason ? { reason: shareLinkModal.skipInternalReason } : {}) }),
       });
       const data = await res.json();
       if (!data.success) { showToast(data.error || "Gagal membuat link review pihak kedua", "warning"); setShareLinkModal((m) => (m ? { ...m, busy: false } : m)); return; }
@@ -8337,6 +8337,29 @@ export default function App() {
     onConfirm: (reason) => postContractFlowAction("skip-external-review", { reason },
       "Review eksternal dilewati — kontrak masuk Proses TTD."),
   });
+  // Hasil revisi atas permintaan pihak eksternal: selain "Ajukan Ulang ke Review Internal", boleh langsung diajukan kembali
+  // ke pihak kedua TANPA review internal (wajib alasan, tercatat di audit). Modal link/kode/catatan yang sama dengan
+  // "Kirim ke Review Pihak Kedua" dipakai ulang; permintaan baru dikirim saat modal dikonfirmasi (atomik di server).
+  const handleResubmitToExternal = () => {
+    if (!selectedContract) return;
+    if (isDraftDirty) {
+      showToast('Masih ada perubahan yang belum disimpan. Klik "Simpan Draft Baru" dulu — kalau tidak, pihak kedua hanya melihat versi tersimpan sebelumnya.', "warning");
+      return;
+    }
+    const target = selectedContract;
+    askText({
+      title: "Ajukan Kembali ke Pihak Kedua (Lewati Review Internal)",
+      label: "Alasan melewati review internal (wajib, tercatat di audit)",
+      placeholder: "mis. Perubahan hanya redaksional dan sudah disepakati Legal",
+      onConfirm: (reason) => {
+        if (!reason.trim()) { showToast("Alasan wajib diisi untuk melewati review internal.", "warning"); return; }
+        setShareLinkModal({
+          kind: "contract", targetId: target.id, days: "14", url: "", busy: false,
+          newRound: true, prevRound: target.externalRoundCount || 0, note: "", skipInternalReason: reason.trim(),
+        });
+      },
+    });
+  };
   // Surat pemutusan tidak melalui review pihak kedua (hanya approval internal) — langsung ke Proses TTD,
   // pihak eksternal cukup diberi tahu & melihat suratnya.
   const handleLetterToSigning = () => postContractFlowAction("skip-external-review", { reason: "Surat pemutusan — tanpa review pihak kedua" },
@@ -23389,6 +23412,7 @@ export default function App() {
                               Menunggu revisi oleh <b>{selectedContract.approvalSubmittedByName || selectedContract.createdByName || "pembuat dokumen"}</b>. Usulan Anda akan diterima/ditolak oleh pembuat dokumen, lalu diajukan ulang ke Review Internal.
                             </div>
                           ) : (
+                          <>
                           <button
                             onClick={async () => {
                               // Editan draft yang belum disimpan TIDAK ikut terkirim:
@@ -23412,6 +23436,17 @@ export default function App() {
                           >
                             <Send className="w-4 h-4" /> {selectedContract.revisionStage ? "Ajukan Ulang ke Review Internal" : "Ajukan Review Internal"}
                           </button>
+                          {selectedContract.revisionStage === "eksternal" && canHoldDocument && !selectedContract.terminatesContractId && (
+                            <button
+                              onClick={handleResubmitToExternal}
+                              data-testid="resubmit-to-external"
+                              title="Lewati Review Internal dan langsung buka ronde Review Pihak Kedua berikutnya. Wajib alasan, tercatat di audit."
+                              className="w-full py-2 text-xs font-bold text-indigo-600 hover:text-indigo-500 bg-slate-950 border border-indigo-500/40 rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <ExternalLink className="w-4 h-4" /> Ajukan Kembali ke Pihak Kedua (Lewati Review Internal)
+                            </button>
+                          )}
+                          </>
                           )}
                         </div>
                       )}
@@ -26999,6 +27034,11 @@ export default function App() {
                       </div>
                       <p className="col-span-2 text-[10px] text-slate-500">Kode dibuat otomatis oleh sistem. Pihak eksternal wajib memasukkan kode untuk membuka dokumen. Tiap ronde revisi eksternal mendapat kode baru; kode bisa dikedaluwarsakan kapan saja.</p>
                     </div>
+                  )}
+                  {shareLinkModal.kind === "contract" && shareLinkModal.skipInternalReason && (
+                    <p className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-700 leading-relaxed">
+                      Review internal <b>dilewati</b> untuk hasil revisi ini. Alasan tercatat di audit: <i>{shareLinkModal.skipInternalReason}</i>
+                    </p>
                   )}
                   {shareLinkModal.kind === "contract" && shareLinkModal.newRound && (
                     <div className="space-y-1.5">

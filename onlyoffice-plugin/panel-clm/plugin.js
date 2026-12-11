@@ -371,6 +371,50 @@
     box.appendChild(r);
   }
 
+  // ---- Terjemahkan (AI): kuota 2x per dokumen; hasilnya VERSI BARU (versi lama diarsipkan) ----
+  // Izin, kuota, dan aturan status SEMUA dijaga server (endpoint /translate); plugin hanya menampilkan & memicu.
+  var tr = { info: null, busy: false, resId: "", armed: false, armTimer: null, noPerm: false };
+  function trRender() {
+    var go = $("trGo"), box = $("trInfo"), i = tr.info;
+    if (tr.noPerm) { box.style.color = "#6b7280"; box.textContent = "Anda tidak memiliki izin untuk menerjemahkan dokumen."; go.disabled = true; $("trMode").disabled = true; return; }
+    if (!i) return;
+    $("trMode").options[0].textContent = "Terjemahan saja (" + (i.sourceLanguage === "en" ? "Indonesia" : "English") + ")";
+    $("trMode").disabled = tr.busy;
+    if (!tr.busy) { box.style.color = i.allowed ? "" : "#991b1b"; box.textContent = "Terpakai " + i.used + " dari " + i.max + " kali. " + (i.allowed ? "Sisa " + i.remaining + " kali." : i.reason); }
+    go.disabled = !i.allowed || tr.busy;
+    go.textContent = tr.busy ? "Menerjemahkan…" : tr.armed ? "Klik lagi untuk konfirmasi (memakai 1 kuota)" : "Terjemahkan";
+  }
+  function loadTranslateInfo() {
+    if (tr.busy) return Promise.resolve();
+    return api("/translate-info").then(function (i) { tr.noPerm = false; tr.info = i; trRender(); })
+      .catch(function (e) {
+        if (e.status === 403) { tr.noPerm = true; trRender(); return; }
+        tr.info = null; $("trGo").disabled = true; $("trInfo").style.color = "#991b1b"; $("trInfo").textContent = "Gagal memuat info translate: " + e.message;
+      });
+  }
+  function trClick() {
+    if (tr.busy || !tr.info || !tr.info.allowed) return;
+    if (!tr.armed) { // klik pertama = minta konfirmasi (memakai kuota yang terbatas)
+      tr.armed = true; trRender();
+      tr.armTimer = setTimeout(function () { tr.armed = false; trRender(); }, 7000);
+      return;
+    }
+    clearTimeout(tr.armTimer); tr.armed = false;
+    // Id yang sama dipakai ulang bila permintaan terputus, supaya retry tidak terhitung sebagai pemakaian baru.
+    if (!tr.resId) tr.resId = "pl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    tr.busy = true; trRender();
+    $("trInfo").style.color = ""; $("trInfo").textContent = "Menerjemahkan dengan AI… bisa memakan beberapa menit. Jangan tutup editor.";
+    api("/translate", { mode: $("trMode").value, reservationId: tr.resId }).then(function (r) {
+      tr.resId = "";
+      say("Terjemahan selesai. Versi " + r.archivedVersion + " diarsipkan, Versi " + (r.version && r.version.version) + " kini aktif. Memuat ulang dokumen…", true);
+      notifyHost(); reloadHost();
+    }).catch(function (e) {
+      var inProgress = e.data && e.data.code === "TRANSLATE_IN_PROGRESS";
+      if (!(inProgress || !e.status || e.status >= 500)) tr.resId = "";
+      say("Gagal: " + e.message, false);
+    }).then(function () { tr.busy = false; loadTranslateInfo(); });
+  }
+
   function loadState() {
     api("").then(function (s) { if (!s.available) { say("Panel hanya untuk dokumen Word.", false); return; } state = s; renderLang(); renderLayout(); })
       .catch(function (e) { say("Gagal memuat: " + e.message, false); });
@@ -382,6 +426,9 @@
     $("saveVars").onclick = saveVars;
     $("partySave").onclick = saveParty;
     $("partyReset").onclick = resetParty;
+    $("trGo").onclick = trClick;
+    loadTranslateInfo();
+    window.addEventListener("focus", loadTranslateInfo);
     loadState();
     loadParty().then(function () { readVars(); tick(true); });
     if (timer) clearInterval(timer);

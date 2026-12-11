@@ -253,6 +253,8 @@ export interface ContractRevisionEntry {
   // Diisi saat dokumen hasil revisi diajukan kembali ke Review Internal.
   resubmittedAt?: string;
   resubmittedBy?: string;
+  // Diisi bila hasil revisi eksternal diajukan kembali ke pihak kedua TANPA Review Internal (lihat /external-review/resubmit).
+  internalReviewSkipped?: { reason: string; by: string };
 }
 
 export interface ContractExternalRound {

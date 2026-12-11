@@ -206,7 +206,15 @@ ok(cmpNo.status === 401, "H  perbandingan butuh login (otorisasi di backend)", c
   // tidak mengganti dokumen aktif di tengah proses review/approval yang sedang berjalan. `cid` ("IT Review
   // Dinamis") sudah diajukan ke review (bukan Draft lagi) sejak bagian C di atas — fixture pas utk ini.
   const notDraftTry = await legal.post(`/api/contracts/${cid}/translate`, { reservationId: "it-notdraft-1" });
-  ok(notDraftTry.status === 409 && /Draft/i.test(notDraftTry.data?.error || ""), "I  translate DITOLAK (409) kalau kontrak bukan Draft lagi — versi aktif tidak boleh berubah di tengah review/approval", notDraftTry.data);
+  // Aturan terbaru (translate-gate.ts): boleh di Draft/revisi, Review Internal, dan Finalisasi (asal tak ada usulan yang belum
+  // diputuskan); DITOLAK selama Review Eksternal (penggabungan markup tamu memakai master awal ronde) dan sejak Proses TTD.
+  // Pada titik ini `cid` sedang Review Eksternal.
+  ok(notDraftTry.status === 409 && notDraftTry.data?.code === "EXTERNAL_REVIEW", "I  translate DITOLAK (409 EXTERNAL_REVIEW) selagi Review Eksternal berjalan", notDraftTry.data);
+  // Review Internal: tahap review diizinkan, tetapi kontrak template yang belum berupa Word tidak dikonversi diam-diam di tengah review.
+  const onRevId = (await legal.post("/api/contracts", { title: "IT Translate OnReview", party1Name: "PT A", party2Name: "PT Mitra", party2Type: "Vendor", category: "Vendor", docType: "Perjanjian Kerjasama", startDate: "2026-01-01", endDate: "2027-01-01", clauses: [{ id: "c1", title: "Kerahasiaan", content: "Para pihak wajib menjaga kerahasiaan informasi." }], variables: {} })).data.contract.id;
+  await legal.post(`/api/contracts/${onRevId}/submit-review`, { approverIds: ["usr-manager"] });
+  const onRevTry = await legal.post(`/api/contracts/${onRevId}/translate`, { reservationId: "it-onreview-1" });
+  ok(onRevTry.status === 409 && onRevTry.data?.code === "NO_DOCX", "I  translate saat Review Internal tidak lagi ditolak karena status (hanya karena belum berupa Word)", onRevTry.data);
 
   // Mode hasil terjemahan (en / bilingual-side / bilingual-stacked) diterima backend tanpa 400 — tetap
   // berhenti di 503 (Gemini tak ada di env uji) SETELAH lolos validasi mode, bukan ditolak krn mode tak dikenal.

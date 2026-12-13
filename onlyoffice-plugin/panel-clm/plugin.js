@@ -336,20 +336,7 @@
     });
   }
 
-  // ---- Bahasa / tata letak ----
-  function renderLang() {
-    var cur = state.lang === "bilingual" ? "bilingual-" + (state.layout === "stacked" ? "stacked" : "side") : state.lang;
-    var bs = $("lang").querySelectorAll("button");
-    for (var i = 0; i < bs.length; i++) {
-      bs[i].className = bs[i].getAttribute("data-m") === cur ? "on" : "";
-      bs[i].onclick = (function (b) { return function () {
-        var m = b.getAttribute("data-m");
-        if (m === cur) return;
-        if (m.indexOf("bilingual") === 0) act("language", { mode: "bilingual", layout: m.split("-")[1] }, "Mengubah bahasa");
-        else act("language", { mode: m }, "Mengubah bahasa");
-      }; })(bs[i]);
-    }
-  }
+  // ---- Tata letak ----
   function chk(label, key, val) {
     var d = document.createElement("div"); d.className = "chk";
     var c = document.createElement("input"); c.type = "checkbox"; c.checked = !!val;
@@ -416,7 +403,7 @@
   }
 
   function loadState() {
-    api("").then(function (s) { if (!s.available) { say("Panel hanya untuk dokumen Word.", false); return; } state = s; renderLang(); renderLayout(); })
+    api("").then(function (s) { if (!s.available) { say("Panel hanya untuk dokumen Word.", false); return; } state = s; renderLayout(); })
       .catch(function (e) { say("Gagal memuat: " + e.message, false); });
   }
 

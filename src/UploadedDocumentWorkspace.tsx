@@ -116,11 +116,6 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
   const [showDownloadPicker, setShowDownloadPicker] = useState(false);
   const revisionInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<EditorHandle>(null);
-  // Fitur Translate (Admin/Legal, maks 2x/dokumen, divalidasi backend) — hasilnya SELALU versi baru (V.2)
-  // aktif & bisa diedit; versi sumber (V.1) otomatis diarsipkan, tidak pernah ditimpa.
-  const [translateMode, setTranslateMode] = useState<"en" | "bilingual-side" | "bilingual-stacked">("en");
-  const [translating, setTranslating] = useState(false);
-  const translateReservationRef = useRef<string>("");
   // Versi arsip yang sedang dibuka di viewer Final View / Show Changes (ArchivedVersionModal).
   const [archiveViewerVersion, setArchiveViewerVersion] = useState<number | null>(null);
 
@@ -202,30 +197,6 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
     const data = await r.json().catch(() => ({}));
     if (!r.ok || !data.success) throw new Error(data.error || "Permintaan gagal");
     return data;
-  };
-
-  // Menerjemahkan versi AKTIF menjadi versi baru (V.2) — versi aktif saat ini otomatis diarsipkan (V.1),
-  // tidak pernah ditimpa, dan tetap bisa dibuka lewat "Versi" (Final View / Show Changes di atas).
-  const handleTranslate = async () => {
-    if (!translateReservationRef.current) {
-      translateReservationRef.current = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `tr-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    }
-    setTranslating(true);
-    try {
-      showToast("Menerjemahkan dokumen dengan AI — mohon tunggu…", "info");
-      const data = await postJson(`/api/contracts/${contract.id}/translate`, {
-        mode: translateMode, sourceLanguage: contract.sourceLanguage || "id", reservationId: translateReservationRef.current,
-      });
-      translateReservationRef.current = "";
-      const archived = data.archivedVersion;
-      await afterNewVersion(data);
-      showToast(`Terjemahan selesai — Versi ${archived} diarsipkan, Versi ${data.version.version} jadi versi aktif & bisa diedit.`, "success");
-    } catch (e: any) {
-      translateReservationRef.current = "";
-      showToast(e.message || "Gagal menerjemahkan dokumen", "warning");
-    } finally {
-      setTranslating(false);
-    }
   };
 
   const uploadVersion = async (blob: Blob, fileName: string, editMethod: string, note: string) => {
@@ -459,21 +430,6 @@ export default function UploadedDocumentWorkspace({ contract, canEdit, reviewer,
               className="px-3 py-1.5 text-[11px] font-bold rounded-lg border bg-slate-900 border-slate-850 text-slate-600 flex items-center gap-1.5 cursor-not-allowed">
               <Lock className="w-3.5 h-3.5" /> Download
             </span>
-          )}
-          {canEdit && (
-            <div className="flex items-center gap-1">
-              <select value={translateMode} onChange={(e) => setTranslateMode(e.target.value as typeof translateMode)} disabled={translating}
-                className="bg-slate-900 border border-slate-800 rounded-lg text-[11px] text-slate-300 px-1.5 py-1.5 cursor-pointer">
-                <option value="en">English Only</option>
-                <option value="bilingual-side">Dwibahasa — Berdampingan</option>
-                <option value="bilingual-stacked">Dwibahasa — Berurutan</option>
-              </select>
-              <button type="button" disabled={translating} onClick={handleTranslate}
-                title={`Menerjemahkan membuat VERSI BARU (aktif, bisa diedit) — versi saat ini otomatis diarsipkan, tidak ditimpa. Sisa ${Math.max(0, 2 - (contract.translateUsageCount || 0))} dari 2 pemakaian.`}
-                className="px-3 py-1.5 text-[11px] font-bold rounded-lg border bg-slate-900 border-slate-800 text-slate-300 hover:border-indigo-500/50 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-wait">
-                <Type className="w-3.5 h-3.5" /> {translating ? "Menerjemahkan…" : `Terjemahkan (AI) · sisa ${Math.max(0, 2 - (contract.translateUsageCount || 0))}x`}
-              </button>
-            </div>
           )}
           <div className="relative">
             <button type="button" onClick={() => setShowVersions((v) => !v)} data-testid="versions-toggle"

@@ -1,3 +1,4 @@
+import type { SignedTextRef } from "./signed-text";
 export interface Tenant {
   id: string;
   name: string;
@@ -489,6 +490,8 @@ export interface Contract {
   exportedPdfUrl?: string; // Hasil export PDF yang di-host server untuk dibagikan via email/WA
   exportedPdfKey?: string; // Kunci storage berkas export di atas — dipakai fetch ulang server-side (mis. lampiran email)
   ocrText?: string; // Teks lengkap hasil OCR dari dokumen scan/hardcopy
+  // Rujukan teks berkas BERTANDA TANGAN (masterPdfUrl) untuk Bandingkan dengan Dokumen — lihat src/signed-text.ts.
+  signedText?: SignedTextRef;
   ocrSimulated?: boolean; // true jika hasil OCR berasal dari mode simulasi (tanpa API key AI)
   lastReminderDate?: string; // Tanggal (YYYY-MM-DD) terakhir reminder proaktif dikirim — cegah notifikasi duplikat per hari
   /** @deprecated Fitur Perpanjang Kontrak sudah dihapus. Field dibiarkan agar data lama tetap terbaca. */

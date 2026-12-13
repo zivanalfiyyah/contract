@@ -93,6 +93,127 @@ export function mergePreamble(units: NarrativeUnit[]): NarrativeUnit[] {
   return [merged, ...units.slice(n)];
 }
 
+const ID_WORDS = new Set(["yang", "dan", "dengan", "ini", "adalah", "untuk", "dalam", "pihak", "atau", "dari", "tidak", "akan", "oleh", "sebagai", "pada", "perjanjian"]);
+const EN_WORDS = new Set(["the", "and", "of", "to", "shall", "this", "in", "agreement", "party", "or", "by", "be", "with", "is", "any", "for"]);
+/** Bahasa teks narasi: "id" (Indonesia), "en" (Inggris), atau "unknown" bila terlalu sedikit/bercampur. */
+export function detectLanguage(texts: string[]): "id" | "en" | "unknown" {
+  let id = 0, en = 0;
+  for (const w of texts.join(" ").toLowerCase().split(/[^a-z]+/)) { if (ID_WORDS.has(w)) id++; else if (EN_WORDS.has(w)) en++; }
+  if (id + en < 15) return "unknown";
+  if (id >= en * 2) return "id";
+  if (en >= id * 2) return "en";
+  return "unknown";
+}
+
+/** Ada judul "Pasal N" / "Article N" tertulis di teks? */
+export function hasPasalHeadings(paragraphs: string[]): boolean {
+  return paragraphs.some((p) => /^\s*(pasal|article)\s+[0-9ivxlcdm]+\b/i.test(p));
+}
+
+/**
+ * Dokumen buatan sistem mencetak JUDUL pasal saja (mis. "Nilai Kontrak & Pembayaran") tanpa tulisan "Pasal N".
+ * Untuk teks berkas bertanda tangan kontrak itu, judul pasal di sistem (`titles`, urut) dipakai sebagai penanda:
+ * paragraf yang sama dengan — atau diawali — judul pasal ke-i diberi judul "Pasal i" di depannya. Teks hasil PDF
+ * kadang menyambung judul dengan kalimat sesudahnya; bagian itu dipisah lagi. Pencarian maju berurutan (boleh
+ * melompati beberapa judul yang tidak ditemukan). Mengembalikan null bila hampir tidak ada judul yang cocok.
+ */
+export function anchorClauseTitles(paragraphs: string[], titles: string[], contents: string[] = []): string[] | null {
+  const norm = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const keys = titles.map((t) => norm(t || ""));
+  const wanted = keys.filter((k) => k.length >= 3).length;
+  if (!wanted) return null;
+  const out: string[] = [];
+  let next = 0, hits = 0;
+  for (const p of paragraphs) {
+    const np = norm(p);
+    let found = -1;
+    for (let j = next; j < Math.min(keys.length, next + 4); j++) {
+      const k = keys[j];
+      if (k.length >= 3 && (np === k || np.startsWith(`${k} `))) { found = j; break; }
+    }
+    if (found < 0) { out.push(p); continue; }
+    const words = titles[found].split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const m = new RegExp(`^\\s*${words.join("[^\\p{L}\\p{N}]+")}`, "iu").exec(p);
+    const titlePart = m ? m[0].trim() : p.trim();
+    const rest = m ? p.slice(m[0].length).replace(/^[\s.:\-–—]+/, "").trim() : "";
+    out.push(`Pasal ${found + 1}`, titlePart);
+    if (rest) out.push(rest);
+    hits++; next = found + 1;
+  }
+  if (hits < Math.min(2, wanted)) return null;
+  // Sesudah pasal TERAKHIR yang ditemukan: buang paragraf yang bukan isi pasal itu (kolom tanda tangan, lampiran
+  // nama, dsb.) — yaitu paragraf yang hampir tidak berbagi kata dengan isi pasal terakhir di sistem dan tidak
+  // berbentuk kalimat. Pemeriksaan berhenti di paragraf pertama yang seperti itu.
+  const lastContent = contents[next - 1];
+  if (lastContent) {
+    const vocab = words(normalizeNarrative(lastContent));
+    const lastHead = out.lastIndexOf(`Pasal ${next}`);
+    for (let i = lastHead + 2; i < out.length; i++) {
+      const w = Array.from(words(normalizeNarrative(out[i])));
+      const overlap = w.length ? w.filter((x) => vocab.has(x)).length / w.length : 0;
+      if (overlap < 0.35 && !/[.;]\s*$/.test(out[i].trim())) { out.length = i; break; }
+    }
+  }
+  return out;
+}
+
+/**
+ * MATRIKS HANYA PASAL (gaya JDIH): buang narasi di luar Pasal (Pembukaan/identitas, komparisi para pihak, judul Bab,
+ * blok tanda tangan setelah kalimat "Demikian …") dan beri label sampai ayat/angka/huruf, mis. "Pasal 3 ayat (2)",
+ * "Pasal 1 angka 4", "Pasal 7 angka 2 huruf b". Penanda ayat/angka/huruf dipindah dari teks ke label, sehingga
+ * pergeseran penomoran tampil sebagai "nomor berubah", bukan perubahan isi.
+ * Dokumen tanpa satu pun judul Pasal dikembalikan apa adanya (detected=false) supaya matriks tidak kosong.
+ */
+const PASAL_LABEL_RE = /^(pasal|article)\s+\S+$/i;
+const AYAT_RE = /^\s*\((\d{1,3})\)\s*/;
+const ANGKA_RE = /^\s*(\d{1,3})[.)]\s+/;
+const HURUF_RE = /^\s*([a-z])[.)]\s+/i;
+const CLOSING_RE = /^\s*demikian\b/i;
+// Judul kolom tanda tangan ("PIHAK PERTAMA", "PIHAK PERTAMA PIHAK KEDUA") → awal blok tanda tangan.
+const SIGN_HEAD_RE = /^\s*((pihak\s+(pertama|kedua|ketiga)|first\s+party|second\s+party)[\s,:]*)+$/i;
+// Keterangan rangkap / meterai di atas kolom tanda tangan ("Rangkap 1 dari 2 — dipegang Pihak Pertama", "METERAI Rp10.000").
+const SIGN_NOTE_RE = /^\s*(meterai|materai)\b|\brangkap\s+\d+\s+dari\s+\d+\b|\bcopy\s+\d+\s+of\s+\d+\b/i;
+// Penanda blok tanda tangan yang bisa MENEMPEL di ujung paragraf pasal terakhir (teks PDF menyambung baris tanpa
+// tanda baca): "Rangkap tunggal — bermeterai …", "METERAI Rp10.000", "PIHAK PERTAMA PIHAK KEDUA", "( Budi ) ( Sasa )".
+// Sengaja ketat (huruf kapital / pola khusus) supaya kalimat pasal biasa ("bea meterai", "dibuat dalam rangkap dua",
+// "Pihak Pertama wajib …") tidak terpotong.
+const SIGN_BLOCK_RES: RegExp[] = [
+  /\b[Rr]angkap\s+(tunggal|\d+\s+dari\s+\d+|ke-?\s*\d+)\s*[—–-]/,
+  /\b(METERAI|MATERAI)\s+Rp/,
+  /\bPIHAK\s+PERTAMA\s+PIHAK\s+KEDUA\b/,
+  /\bFIRST\s+PARTY\s+SECOND\s+PARTY\b/,
+  /\(\s*[^()\n]{1,40}\)\s*\(\s*[^()\n]{1,40}\)\s*$/,
+];
+/** Posisi awal blok tanda tangan di teks (-1 = tidak ada). */
+export function signatureBlockStart(text: string): number {
+  let at = -1;
+  for (const re of SIGN_BLOCK_RES) { const m = re.exec(text); if (m && (at < 0 || m.index < at)) at = m.index; }
+  return at;
+}
+export function pasalOnlyUnits(units: NarrativeUnit[]): { units: NarrativeUnit[]; detected: boolean } {
+  if (!units.some((u) => PASAL_LABEL_RE.test(u.label))) return { units, detected: false };
+  const out: NarrativeUnit[] = [];
+  let pasal = "", ayat = "", angka = "", closed = false;
+  for (const u of units) {
+    if (!PASAL_LABEL_RE.test(u.label)) continue;
+    if (u.label !== pasal) { pasal = u.label; ayat = ""; angka = ""; closed = false; }
+    let text = u.text.trim();
+    // Setelah "Demikian …": baris pendek tanpa akhir kalimat = blok tanda tangan (nama pihak, nama, jabatan).
+    if (closed && text.length <= 100 && !/[.;]$/.test(text)) continue;
+    if (SIGN_HEAD_RE.test(text) || (SIGN_NOTE_RE.test(text) && text.length <= 120)) { closed = true; continue; }
+    // Blok tanda tangan yang tersambung ke paragraf pasal: potong di situ, sisanya dibuang.
+    const sig = signatureBlockStart(text);
+    if (sig >= 0) { closed = true; text = text.slice(0, sig).trim(); if (!text) continue; }
+    let sub = "", m: RegExpExecArray | null;
+    if ((m = AYAT_RE.exec(text))) { ayat = `ayat (${m[1]})`; angka = ""; sub = ayat; text = text.slice(m[0].length); }
+    else if ((m = ANGKA_RE.exec(text))) { angka = `angka ${m[1]}`; sub = [ayat, angka].filter(Boolean).join(" "); text = text.slice(m[0].length); }
+    else if ((m = HURUF_RE.exec(text))) { sub = [ayat, angka, `huruf ${m[1].toLowerCase()}`].filter(Boolean).join(" "); text = text.slice(m[0].length); }
+    if (CLOSING_RE.test(text)) closed = true;
+    out.push({ ...u, label: sub ? `${pasal} ${sub}` : pasal, text: text.trim() || u.text.trim() });
+  }
+  return { units: out.map((u, i) => ({ ...u, id: `u${i}`, order: i })), detected: true };
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Kemiripan
 // ---------------------------------------------------------------------------------------------------------------

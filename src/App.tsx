@@ -10,6 +10,7 @@ import JSZip from "jszip";
 import { saveAs } from "file-saver";
 import { diffWords } from "diff";
 import DOMPurify from "dompurify";
+import { isSignedTextReady } from "./signed-text";
 import { isFullAccessRole, ROLE_DEFS, DEFAULT_MENUS_BY_ROLE, isDivisionRole, roleLabelOf, canBeApprover, canReviewContract, isPermAllowed, PERMISSIONS, PERM_GROUPS, MATRIX_ROLES, R as ROLE_GROUPS } from "./roles";
 import UploadedDocumentWorkspace, { ReadOnlyDocumentView } from "./UploadedDocumentWorkspace";
 import DashboardView from "./DashboardView";
@@ -6415,6 +6416,9 @@ export default function App() {
   const [comparePickerOpen, setComparePickerOpen] = useState(false);
   const [matrixOpen, setMatrixOpen] = useState(false);
   const [comparePickerQ, setComparePickerQ] = useState("");
+  // Bandingkan dengan Dokumen: id kontrak Aktif yang sedang dibaca teks berkas bertanda tangannya (OCR) + pesan gagal.
+  const [pickerOcrBusy, setPickerOcrBusy] = useState<string | null>(null);
+  const [pickerOcrErr, setPickerOcrErr] = useState<{ id: string; msg: string } | null>(null);
 
   // PDF Export State
   const [isExportingPdf, setIsExportingPdf] = useState(false);
@@ -10097,7 +10101,11 @@ export default function App() {
 
   // Bandingkan dengan dokumen lain — user memilih sendiri pembandingnya, tapi
   // hanya yang SEJENIS (apple to apple): jenis dokumen sama, kalau jenisnya
-  // belum terisi pakai kategori yang sama.
+  // belum terisi pakai kategori yang sama. PEMBANDING WAJIB berstatus Aktif
+  // (kontrak yang sedang berlaku) supaya yang terlihat adalah perbedaan antara
+  // ketentuan yang berlaku dan dokumen ini; dokumen yang dibuka boleh status apa
+  // saja (mis. Draft baru dibandingkan dengan kontrak aktif). Server memeriksa
+  // ulang (POST /api/compare/narrative, kode COMPARE_TARGET_NOT_ACTIVE).
   const handleComparePreviousContract = () => {
     if (!selectedContract) return;
     setComparePickerQ("");
@@ -10108,7 +10116,7 @@ export default function App() {
     const sc = selectedContract;
     const q = comparePickerQ.trim().toLowerCase();
     return contracts
-      .filter((c) => c.id !== sc.id && (sc.docType ? sameText(c.docType, sc.docType) : (c.category === sc.category && !c.docType)))
+      .filter((c) => c.id !== sc.id && c.status === "Aktif" && (sc.docType ? sameText(c.docType, sc.docType) : (c.category === sc.category && !c.docType)))
       .filter((c) => !q || [c.title, c.contractNumber, c.party2Name].join(" ").toLowerCase().includes(q))
       .sort((x, y) => (Number(sameText(y.party2Name, sc.party2Name)) - Number(sameText(x.party2Name, sc.party2Name))) || new Date(y.createdAt).getTime() - new Date(x.createdAt).getTime());
   })();
@@ -21209,7 +21217,7 @@ export default function App() {
                   {toolbarCatEff === "doc" && (
                   <button
                     onClick={handleComparePreviousContract}
-                    title="Pilih dokumen lain yang sejenis (apple to apple) untuk dibandingkan dengan dokumen ini. Untuk membandingkan antar versi dokumen ini, pakai menu Versi."
+                    title="Bandingkan dokumen ini dengan kontrak sejenis yang berstatus Aktif (apple to apple), untuk melihat apa yang berbeda dari ketentuan yang sedang berlaku. Untuk membandingkan antar versi dokumen ini, pakai menu Versi."
                     className="px-4 py-2 bg-amber-600/20 hover:bg-amber-600/30 text-amber-400 text-xs font-semibold rounded-xl border border-amber-500/30 transition flex items-center gap-1"
                   >
                     <ArrowLeftRight className="w-3.5 h-3.5" />
@@ -26645,15 +26653,38 @@ export default function App() {
           <div onClick={(e) => e.stopPropagation()} className="modal-panel relative w-full max-w-xl max-h-[85vh] flex flex-col bg-slate-900 p-6 rounded-2xl gap-3">
             <button type="button" onClick={() => setComparePickerOpen(false)} aria-label="Tutup" className="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-950 text-slate-400 hover:text-slate-100 text-lg leading-none cursor-pointer">×</button>
             <h3 className="font-bold text-sm text-amber-400 pr-10">Bandingkan dengan Dokumen</h3>
-            <p className="text-[11px] text-slate-500">Hanya dokumen sejenis ({selectedContract.docType || selectedContract.category}) yang bisa dipilih, supaya perbandingannya apple to apple.</p>
+            <p className="text-[11px] text-slate-500">Hanya dokumen sejenis ({selectedContract.docType || selectedContract.category}) yang berstatus <b>Aktif</b> yang bisa dipilih, supaya yang terlihat adalah perbedaan dokumen ini dengan kontrak yang sedang berlaku.</p>
             <input value={comparePickerQ} onChange={(e) => setComparePickerQ(e.target.value)} placeholder="Cari nomor, judul, mitra…" className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-indigo-500" />
             <div className="overflow-y-auto space-y-1.5 min-h-0">
-              {comparePickerCandidates.length === 0 && <p className="text-center text-xs text-slate-500 italic py-8">Belum ada dokumen sejenis lain untuk dibandingkan.</p>}
+              {comparePickerCandidates.length === 0 && <p className="text-center text-xs text-slate-500 italic py-8">Belum ada dokumen sejenis berstatus Aktif untuk dibandingkan.</p>}
               {comparePickerCandidates.map((c) => (
-                <button key={c.id} onClick={() => { setCompareTarget(c); setComparePickerOpen(false); setIsComparing(true); }} className="w-full text-left px-3 py-2.5 rounded-xl bg-slate-950 hover:bg-mist transition cursor-pointer">
+                <div key={c.id} className="relative">
+                {!isSignedTextReady(c) && (
+                  <button
+                    type="button"
+                    disabled={pickerOcrBusy === c.id}
+                    onClick={async () => {
+                      setPickerOcrBusy(c.id); setPickerOcrErr(null);
+                      try {
+                        const r = await fetch(`/api/contracts/${c.id}/signed-text`, { method: "POST" });
+                        const j = await r.json().catch(() => ({}));
+                        if (!r.ok) setPickerOcrErr({ id: c.id, msg: j.error || "Gagal membaca teks berkas bertanda tangan." });
+                        else await fetchInitialData();
+                      } catch { setPickerOcrErr({ id: c.id, msg: "Gagal membaca teks berkas bertanda tangan." }); }
+                      finally { setPickerOcrBusy(null); }
+                    }}
+                    className="absolute top-2.5 right-3 z-10 px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-white text-[10px] font-bold rounded-lg disabled:opacity-60 cursor-pointer"
+                  >
+                    {pickerOcrBusy === c.id ? "Membaca…" : "Jalankan OCR"}
+                  </button>
+                )}
+                <button onClick={() => { setCompareTarget(c); setComparePickerOpen(false); setIsComparing(true); }} className="w-full text-left px-3 py-2.5 pr-28 rounded-xl bg-slate-950 hover:bg-mist transition cursor-pointer">
                   <p className="text-xs font-bold text-slate-200">{c.title}</p>
                   <p className="text-[10px] text-slate-500 font-mono">{c.contractNumber}{c.party2Name ? ` · ${c.party2Name}` : ""}{sameText(c.party2Name, selectedContract.party2Name) ? " · pihak sama" : ""}</p>
+                  {!isSignedTextReady(c) && <p className="text-[10px] text-amber-400 mt-0.5">Belum di-OCR — teks berkas bertanda tangan belum dibaca.</p>}
+                  {pickerOcrErr?.id === c.id && <p className="text-[10px] text-rose-400 mt-0.5">{pickerOcrErr.msg}</p>}
                 </button>
+                </div>
               ))}
             </div>
           </div>
@@ -29664,11 +29695,21 @@ export default function App() {
 
       {/* COMPARE CONTRACTS MODAL */}
       {matrixOpen && isComparing && compareTarget && selectedContract && (
-        <NarrativeCompareModal
-          oldSide={{ contractId: compareTarget.id, label: `${compareTarget.contractNumber} — ${compareTarget.title}` }}
-          newSide={{ contractId: selectedContract.id, label: `${selectedContract.contractNumber} — ${selectedContract.title}` }}
-          onClose={() => setMatrixOpen(false)}
-        />
+        (() => {
+          // Aktif vs Aktif: kolom kiri = kontrak yang LEBIH LAMA (tanggal mulai, lalu tanggal dibuat).
+          const bothActive = selectedContract.status === "Aktif" && compareTarget.status === "Aktif";
+          const ageOf = (c: Contract) => new Date(c.startDate || c.createdAt).getTime() || 0;
+          const [older, newer] = bothActive && ageOf(selectedContract) < ageOf(compareTarget) ? [selectedContract, compareTarget] : [compareTarget, selectedContract];
+          return (
+            <NarrativeCompareModal
+              oldSide={{ contractId: older.id, label: `${older.contractNumber} — ${older.title}` }}
+              newSide={{ contractId: newer.id, label: `${newer.contractNumber} — ${newer.title}` }}
+              oldHeading={bothActive ? "Kontrak Lama" : undefined}
+              newHeading={bothActive ? "Kontrak Baru" : undefined}
+              onClose={() => setMatrixOpen(false)}
+            />
+          );
+        })()
       )}
       {isComparing && compareTarget && selectedContract && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">

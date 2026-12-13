@@ -15,7 +15,7 @@ import {
 } from "./src/types";
 import { isFullAccessRole, isPermAllowed, sanitizeActionPermissions, canViewContract, canReviewContract, canBeApprover, isDivisionRole, DIVISION_ROLES, roleLabelOf } from "./src/roles";
 import { contractStage, jobStage, isInForce, wasEverInForce, unifiedStatusLabel, UnifiedStatus, LEGAL_STAGES } from "./src/workflow";
-import { loadDB, saveDB, initDB, DEFAULT_TENANT_ID, makeDefaultUsers } from "./db.js";
+import { loadDB, saveDB, initDB, flushForShutdown, DEFAULT_TENANT_ID, makeDefaultUsers } from "./db.js";
 import { startReminderScheduler, runReminderCheck } from "./reminders.js";
 import { startBackupScheduler, runBackup, listBackups } from "./backup.js";
 import { isEmailConfigured, sendEmail, testEmailConnection, emailTemplate, escapeEmailHtml } from "./email.js";
@@ -39,7 +39,9 @@ import {
 } from "./content-baseline.js";
 import { extractTrackedChanges, newChanges, changeKey, clauseChanges, resolveLocation, type ExtractedChange } from "./tracklog.js";
 import { docxFinalParagraphs, htmlToText } from "./content-baseline.js";
-import { compareNarratives, unitsFromClauses, unitsFromParagraphs, type NarrativeUnit } from "./src/narrative-compare.js";
+import { compareNarratives, unitsFromClauses, unitsFromParagraphs, pasalOnlyUnits, hasPasalHeadings, anchorClauseTitles, detectLanguage, type NarrativeUnit } from "./src/narrative-compare.js";
+import { docxCompareParagraphs } from "./docx-compare-text.js";
+import { signedSourceKeyOf, isSignedTextReady, reflowPdfText, hasUsableTextLayer, type SignedTextRef } from "./src/signed-text";
 import { convertDocToDocx, convertDocxToPdf, isOfficeConverterAvailable } from "./office-convert.js";
 import { extractPdfLayout, applyPdfEdits } from "./pdf-text-edit.js";
 import { convertPdfToDocx } from "./pdf-to-docx.js";
@@ -4341,14 +4343,172 @@ async function narrativeUnitsOf(db: any, contract: Contract): Promise<NarrativeU
   return unitsFromClauses(clauses, { preamble: preambleComposer ? render(htmlToText(preambleComposer(db, contract))) : undefined });
 }
 
+// ---- Teks untuk MATRIKS SANDINGAN: pasal dibaca seperti tampilan dokumen ----
+// Dokumen buatan sistem mencetak judul pasal tanpa tulisan "Pasal N", dan dokumen Word sering memakai penomoran
+// otomatis. Bila teks tidak memuat "Pasal N", judul pasal kontrak di sistem dipakai sebagai penanda (anchorClauseTitles).
+function withClauseAnchors(paragraphs: string[], contract: Contract): string[] {
+  if (hasPasalHeadings(paragraphs)) return paragraphs;
+  const clauses = (contract.clauses || []).slice().sort((a, b) => a.order - b.order);
+  const vars = (contract.variables || {}) as Record<string, string>;
+  const contents = clauses.map((c) => htmlToText(c.content || "").replace(/\{\{\s*([\w.]+)\s*\}\}/g, (all, k: string) => (vars[k] ? String(vars[k]) : all)));
+  return anchorClauseTitles(paragraphs, clauses.map((c) => c.title || ""), contents) || paragraphs;
+}
+/**
+ * Pasal di sistem dalam satu bahasa (id = judul/isi, en = titleEn/contentEn), untuk draft yang dokumennya sudah
+ * DITERJEMAHKAN oleh sistem sehingga bahasanya beda dengan kontrak pembanding. null bila terjemahan tidak tersedia.
+ */
+function clauseUnitsInLanguage(contract: Contract, lang: "id" | "en"): NarrativeUnit[] | null {
+  const clauses = (contract.clauses || []).slice().sort((a, b) => a.order - b.order);
+  if (!clauses.length || !clauses.some((c) => c.titleEn || c.contentEn)) return null; // bukan hasil terjemahan sistem
+  if (lang === "en" && clauses.some((c) => (c.content || "").trim() && !(c.contentEn || "").trim())) return null;
+  const vars = (contract.variables || {}) as Record<string, string>;
+  const render = (t: string) => t.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (all, k: string) => (vars[k] ? String(vars[k]) : all));
+  return unitsFromClauses(clauses.map((c) => ({
+    title: (lang === "en" ? c.titleEn || c.title : c.title) || "",
+    text: render(htmlToText((lang === "en" ? c.contentEn : c.content) || "")),
+  })));
+}
+
+/** Draft kerja untuk matriks (dokumen belum Aktif). Dokumen template tetap memakai pasal di sistem. */
+async function compareDraftUnitsOf(db: any, contract: Contract): Promise<NarrativeUnit[]> {
+  if (resolveDocumentSource(contract) === "upload") {
+    const base = await reviewBaseBuffer(db, contract);
+    if (base) return unitsFromParagraphs(withClauseAnchors((await docxCompareParagraphs(base.buf)).paragraphs, contract));
+    if (contract.ocrText) return unitsFromParagraphs(withClauseAnchors(String(contract.ocrText).split(/\n/), contract));
+    return [];
+  }
+  return narrativeUnitsOf(db, contract);
+}
+
+// ---- Teks berkas BERTANDA TANGAN untuk Bandingkan dengan Dokumen (lihat src/signed-text.ts) ----
+// Kontrak Aktif dibandingkan memakai isi berkas yang ditandatangani (masterPdfUrl), bukan draft di sistem.
+// Dibaca sekali lalu disimpan sebagai .txt di penyimpanan; kontrak hanya menyimpan rujukannya. Tidak menyentuh
+// pasal, ocrText, status, atau berkas bertanda tangan itu sendiri.
+const SIGNED_TEXT_PROMPT = `Baca seluruh teks dokumen kontrak bertanda tangan ini (OCR). Salin teksnya APA ADANYA, jangan merangkum,
+jangan memperbaiki, jangan menerjemahkan. Satu paragraf per elemen; judul pasal (mis. "Pasal 1") dan judul pasal di bawahnya
+masing-masing elemen sendiri; butir daftar masing-masing elemen sendiri. Abaikan nomor halaman, paraf, cap/stempel, dan coretan
+tanda tangan. Balas JSON: { "paragraphs": ["paragraf 1", "paragraf 2", ...] }.`;
+
+// Sengaja bukan union diskriminan (narrowing `if (!r.ok)` tidak konsisten di berkas raksasa ini — lihat translate-gate.ts).
+type SignedTextOutcome = { ok: boolean; status?: number; error?: string };
+const signedTextInflight = new Map<string, Promise<SignedTextOutcome>>();
+const signedTextLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false,
+  message: { error: "Terlalu banyak permintaan OCR. Coba lagi dalam beberapa menit." },
+});
+
+/** Baca teks berkas bertanda tangan kontrak `contractId` bila belum ada/kedaluwarsa. Aman dipanggil berulang. */
+function ensureSignedText(contractId: string): Promise<SignedTextOutcome> {
+  const running = signedTextInflight.get(contractId);
+  if (running) return running;
+  const job = (async (): Promise<SignedTextOutcome> => {
+    const fail = (status: number, error: string): SignedTextOutcome => ({ ok: false, status, error });
+    const c0 = ((loadDB().contracts || []) as Contract[]).find((c) => c.id === contractId);
+    if (!c0) return fail(404, "Kontrak tidak ditemukan.");
+    const sourceKey = signedSourceKeyOf(c0);
+    if (!sourceKey || !c0.masterPdfUrl) return fail(400, "Kontrak ini belum punya berkas bertanda tangan.");
+    if (isSignedTextReady(c0)) return { ok: true };
+
+    let buf: Buffer;
+    try {
+      buf = await readStoredDocument({ key: sourceKey, url: c0.masterPdfUrl } as StoredDocumentRef, uploadDir);
+    } catch (err) {
+      logger.warn({ err, contractId }, "Teks TTD: gagal membaca berkas bertanda tangan");
+      return fail(502, "Gagal mengambil berkas bertanda tangan dari penyimpanan. Coba lagi beberapa saat lagi.");
+    }
+    const format = sniffFormat(buf, sourceKey);
+    let paragraphs: string[] = [];
+    let method: "pdf-text" | "ocr" | "docx" = "ocr";
+    if (format === "docx") {
+      paragraphs = (await docxFinalParagraphs(buf)).map((p) => p.trim()).filter(Boolean);
+      method = "docx";
+    } else if (format === "pdf") {
+      try {
+        const pages = await pdfPageTexts(buf);
+        const reflowed = reflowPdfText(pages.join("\n\n"));
+        if (hasUsableTextLayer(reflowed, pages.length)) { paragraphs = reflowed; method = "pdf-text"; }
+      } catch (err) {
+        logger.warn({ err, contractId }, "Teks TTD: teks PDF tidak terbaca, lanjut OCR");
+      }
+    } else if (format !== "image") {
+      return fail(415, "Format berkas bertanda tangan tidak dikenali (harus PDF, JPG, PNG, atau Word).");
+    }
+    if (!paragraphs.length) {
+      // Scan TTD basah (tanpa lapisan teks) → OCR dengan Gemini.
+      if (!isGeminiConfigured()) return fail(503, "OCR belum tersedia — GEMINI_API_KEY belum dikonfigurasi di server. Hubungi admin.");
+      if (buf.length > 14 * 1024 * 1024) return fail(413, "Berkas bertanda tangan terlalu besar untuk OCR (maks. ±14 MB).");
+      const mime = format === "pdf" ? "application/pdf" : buf[0] === 0x89 ? "image/png" : "image/jpeg";
+      try {
+        const response = await ai.models.generateContent({
+          model: "gemini-3.5-flash",
+          contents: [{ inlineData: { mimeType: mime, data: buf.toString("base64") } }, { text: SIGNED_TEXT_PROMPT }],
+          config: { responseMimeType: "application/json" },
+        });
+        const raw: any = parseAiJson(response.text);
+        const list: unknown[] = Array.isArray(raw) ? raw : Array.isArray(raw?.paragraphs) ? raw.paragraphs : [];
+        paragraphs = list.map((p) => (typeof p === "string" ? p.replace(/\s+/g, " ").trim() : "")).filter(Boolean);
+      } catch (err) {
+        logger.warn({ err, contractId }, "Teks TTD: OCR gagal");
+        return fail(502, "OCR gagal membaca berkas bertanda tangan. Coba lagi beberapa saat lagi.");
+      }
+      method = "ocr";
+    }
+    if (!paragraphs.length) return fail(422, "Tidak ada teks yang terbaca dari berkas bertanda tangan (kosong atau buram).");
+
+    const text = paragraphs.join("\n");
+    const stored = await storeFile(Buffer.from(text, "utf8"), uploadFileKey("teks-ttd.txt"), "text/plain");
+    // Pembacaan bisa memakan waktu — tulis hanya bila berkas bertanda tangan masih SAMA dengan yang dibaca.
+    const db = loadDB();
+    const c = ((db.contracts || []) as Contract[]).find((x) => x.id === contractId);
+    if (!c || signedSourceKeyOf(c) !== sourceKey) return fail(409, "Berkas bertanda tangan berubah selama dibaca. Coba lagi.");
+    c.signedText = { key: stored.key, url: stored.url, sourceKey, method, at: new Date().toISOString(), chars: text.length };
+    saveDB(db);
+    logger.info({ contractId, method, chars: text.length }, "Teks TTD tersimpan");
+    return { ok: true };
+  })().catch((err): SignedTextOutcome => {
+    logger.error({ err, contractId }, "Teks TTD: gagal");
+    return { ok: false, status: 500, error: "Gagal membaca teks berkas bertanda tangan." };
+  }).finally(() => { signedTextInflight.delete(contractId); });
+  signedTextInflight.set(contractId, job);
+  return job;
+}
+
+/** Narasi teks bertanda tangan (null = belum dibaca / berkas sudah diganti). */
+async function signedNarrativeUnitsOf(contract: Contract): Promise<NarrativeUnit[] | null> {
+  if (!isSignedTextReady(contract) || !contract.signedText) return null;
+  const buf = await readStoredDocument({ key: contract.signedText.key, url: contract.signedText.url } as StoredDocumentRef, uploadDir);
+  return unitsFromParagraphs(withClauseAnchors(buf.toString("utf8").split(/\n/), contract));
+}
+
+// Jalankan baca teks berkas bertanda tangan secara manual (mis. kontrak Aktif lama sebelum fitur ini ada).
+// Hanya membaca berkas & menyimpan hasil bacanya — tidak mengubah isi/status kontrak.
+app.post("/api/contracts/:id/signed-text", requireAuth, signedTextLimiter, async (req: AuthedRequest, res) => {
+  const contract = findOwnedContract(loadDB(), req, req.params.id);
+  if (!contract) return res.status(404).json({ error: "Kontrak tidak ditemukan" });
+  const r = await ensureSignedText(contract.id);
+  if (!r.ok) return res.status(r.status || 500).json({ error: r.error || "Gagal membaca teks berkas bertanda tangan." });
+  const fresh = findOwnedContract(loadDB(), req, req.params.id);
+  res.json({ success: true, signedText: fresh?.signedText || null });
+});
+
 app.post("/api/compare/narrative", requireAuth, async (req: AuthedRequest, res) => {
   const db = loadDB();
   try {
-    const side = async (id: unknown, text: unknown): Promise<{ label: string; units: NarrativeUnit[] } | null> => {
+    const side = async (id: unknown, text: unknown): Promise<{ label: string; units: NarrativeUnit[]; source?: string; contract?: Contract } | null> => {
       if (typeof id === "string" && id) {
         const c = findOwnedContract(db, req, id);
         if (!c) return null;
-        return { label: `${c.contractNumber} — ${c.title}`, units: await narrativeUnitsOf(db, c) };
+        // Kontrak Aktif dibandingkan memakai isi berkas BERTANDA TANGAN; dokumen lain memakai draft kerjanya.
+        if (c.status === "Aktif") {
+          const units = await signedNarrativeUnitsOf(c);
+          if (!units) {
+            throw Object.assign(new Error(`Teks berkas bertanda tangan ${c.contractNumber} belum dibaca (OCR). Jalankan OCR dulu, lalu bandingkan lagi.`), {
+              status: 409, code: "SIGNED_TEXT_MISSING", contractId: c.id,
+            });
+          }
+          return { label: `${c.contractNumber} — ${c.title}`, units, source: c.signedText!.method };
+        }
+        return { label: `${c.contractNumber} — ${c.title}`, units: await compareDraftUnitsOf(db, c), source: "draft", contract: c };
       }
       if (typeof text === "string" && text.trim()) return { label: "Teks", units: unitsFromParagraphs(text.slice(0, 400000).split(/\n/)) };
       return null;
@@ -4359,16 +4519,44 @@ app.post("/api/compare/narrative", requireAuth, async (req: AuthedRequest, res) 
       const buf = Buffer.from(b64, "base64");
       if (buf.length > 6 * 1024 * 1024) throw Object.assign(new Error("Berkas pembanding maksimal 6 MB."), { status: 413 });
       if (buf.subarray(0, 2).toString("latin1") !== "PK") throw Object.assign(new Error("Berkas pembanding harus .docx."), { status: 400 });
-      return { label: typeof name === "string" && name ? name.slice(0, 120) : "Berkas unggahan", units: unitsFromParagraphs(await docxFinalParagraphs(buf)) };
+      return { label: typeof name === "string" && name ? name.slice(0, 120) : "Berkas unggahan", units: unitsFromParagraphs((await docxCompareParagraphs(buf)).paragraphs) };
     };
+    // Kontrak PEMBANDING (sisi lama) wajib berstatus Aktif: fitur ini untuk melihat perbedaan dokumen dengan
+    // kontrak yang sedang berlaku. Sisi "dokumen ini" (newContractId) boleh status apa saja. Berkas .docx
+    // unggahan tidak terkena aturan ini (tidak punya status).
+    if (!req.body?.oldDocx && typeof req.body?.oldContractId === "string" && req.body.oldContractId) {
+      const target = findOwnedContract(db, req, req.body.oldContractId);
+      if (target && target.status !== "Aktif") {
+        return res.status(409).json({ code: "COMPARE_TARGET_NOT_ACTIVE", error: "Dokumen pembanding harus kontrak yang berstatus Aktif." });
+      }
+    }
     const left = (await docxSide(req.body?.oldDocx, req.body?.oldDocxName)) || await side(req.body?.oldContractId, req.body?.oldText);
     const right = (await docxSide(req.body?.newDocx, req.body?.newDocxName)) || await side(req.body?.newContractId, req.body?.newText);
     if (!left || !right) return res.status(400).json({ error: "Pilih dua dokumen (atau isi dua teks) untuk dibandingkan." });
     if (left.units.length > 3000 || right.units.length > 3000) return res.status(413).json({ error: "Dokumen terlalu panjang untuk dibandingkan sekaligus." });
-    const result = compareNarratives(left.units, right.units);
-    res.json({ oldLabel: left.label, newLabel: right.label, ...result });
+    // Matriks hanya berisi Pasal (tanpa pembukaan/identitas/tanda tangan), berlabel sampai ayat/angka.
+    const oldPasal = pasalOnlyUnits(left.units);
+    let newPasal = pasalOnlyUnits(right.units);
+    // Bahasa berbeda (mis. draft sudah diterjemahkan ke Inggris, kontrak Aktif berbahasa Indonesia): kalimat tidak
+    // bisa dicocokkan. Bila draft itu diterjemahkan oleh sistem, pakai teks pasal di sistem dalam bahasa pembanding.
+    const oldLang = detectLanguage(oldPasal.units.map((u) => u.text));
+    let newLang = detectLanguage(newPasal.units.map((u) => u.text));
+    const rightSide = right as { label: string; units: NarrativeUnit[]; source?: string; contract?: Contract };
+    if (oldLang !== "unknown" && newLang !== "unknown" && oldLang !== newLang && rightSide.source === "draft" && rightSide.contract) {
+      const alt = clauseUnitsInLanguage(rightSide.contract, oldLang);
+      if (alt && alt.length) {
+        newPasal = pasalOnlyUnits(alt);
+        newLang = oldLang;
+        rightSide.source = oldLang === "id" ? "system-id" : "system-en";
+      }
+    }
+    const result = compareNarratives(oldPasal.units, newPasal.units);
+    res.json({
+      oldLabel: left.label, newLabel: right.label, oldSource: (left as any).source || "upload", newSource: (right as any).source || "upload",
+      pasalDetected: { old: oldPasal.detected, new: newPasal.detected }, languages: { old: oldLang, new: newLang }, ...result,
+    });
   } catch (err: any) {
-    if (err?.status) return res.status(err.status).json({ error: err.message });
+    if (err?.status) return res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code, contractId: err.contractId } : {}) });
     logger.error({ err }, "Perbandingan narasi gagal");
     res.status(500).json({ error: err?.message || "Gagal membandingkan dokumen." });
   }
@@ -5726,6 +5914,8 @@ app.post("/api/contracts/:id/digital-signing/finalize", requireAuth, requirePerm
     logger.warn({ err, contractId: contract.id }, "TTD Digital: gagal mencatat versi dokumen (masterPdfUrl tetap tersimpan)");
   }
   saveDB(db);
+  // Baca teks PDF final TTD digital di latar belakang (untuk Bandingkan dengan Dokumen).
+  void ensureSignedText(contract.id);
   res.json({ success: true, contract, signatureEmbedNote: embedNote, signatureEmbeddedInBody: embeddedInBody });
 });
 
@@ -5977,6 +6167,8 @@ app.post("/api/contracts/:id/activate", requireAuth, requirePerm("signing.manage
   applyArchiveEffects(db, req, contract, "TTD basah diunggah", req.file.originalname, linkedJobForActivation?.id);
 
   saveDB(db);
+  // Baca teks scan bertanda tangan di latar belakang (untuk Bandingkan dengan Dokumen). Gagal = bisa diulang manual.
+  void ensureSignedText(contract.id);
   res.json({ success: true, contract });
 });
 
@@ -6752,18 +6944,18 @@ function ocrCanWriteClauses(c: Contract, user: { id: string; role: string }): bo
 // Kontrak Upload yang belum diaktivasi memakai versi dokumen terkini; selain
 // itu memakai masterPdfUrl (berkas upload / bukti TTD basah). Dulu berkas
 // hanya dicari di disk lokal, sehingga OCR selalu gagal bila cloud storage aktif.
-async function loadOcrSourceFile(contract: Contract): Promise<{ buf: Buffer; fileName: string }> {
+async function loadOcrSourceFile(contract: Contract): Promise<{ buf: Buffer; fileName: string; key?: string }> {
   const fail = (status: number, message: string) => Object.assign(new Error(message), { status });
   const useWorkingDocument = resolveDocumentSource(contract) === "upload" && !contract.activationProofKey;
   const ref = useWorkingDocument
     ? (contract.currentDocument || contract.originalDocument || legacyDocumentRef(contract))
     : undefined;
-  if (ref) return { buf: await readStoredDocument(ref, uploadDir), fileName: ref.fileName };
+  if (ref) return { buf: await readStoredDocument(ref, uploadDir), fileName: ref.fileName, key: ref.key };
   const url = contract.masterPdfUrl;
   if (!url) throw fail(400, "Kontrak ini tidak memiliki dokumen upload untuk di-OCR");
   const fileName = path.basename(url.split("?")[0]);
   const key = contract.activationProofKey || fileName;
-  return { buf: await readStoredDocument({ key, url } as StoredDocumentRef, uploadDir), fileName };
+  return { buf: await readStoredDocument({ key, url } as StoredDocumentRef, uploadDir), fileName, key };
 }
 
 // Rapikan balasan Gemini menjadi { fullText, clauses } yang pasti bertipe benar,
@@ -6801,7 +6993,7 @@ app.post("/api/contracts/:id/ocr", requireAuth, requirePerm("contract.edit"), oc
     return res.status(503).json({ error: "OCR belum tersedia — GEMINI_API_KEY belum dikonfigurasi di server. Hubungi admin. Tidak ada data yang diubah." });
   }
 
-  let source: { buf: Buffer; fileName: string };
+  let source: { buf: Buffer; fileName: string; key?: string };
   try {
     source = await loadOcrSourceFile(contract0);
   } catch (err: any) {
@@ -6861,6 +7053,23 @@ app.post("/api/contracts/:id/ocr", requireAuth, requirePerm("contract.edit"), oc
     return res.status(422).json({ error: "Tidak ada teks yang terbaca dari dokumen ini (kosong, buram, atau bukan dokumen teks). Tidak ada data yang diubah." });
   }
 
+  // Bila yang di-OCR adalah berkas BERTANDA TANGAN kontrak ini, hasilnya sekaligus dipakai Bandingkan dengan Dokumen
+  // (contract.signedText) — supaya kontrak yang sudah di-OCR tidak lagi tertulis "Belum di-OCR". Gagal menyimpan
+  // tidak menggagalkan OCR.
+  const signedKeyAtOcr = signedSourceKeyOf(contract0);
+  let signedTextFromOcr: SignedTextRef | null = null;
+  if (signedKeyAtOcr && source.key === signedKeyAtOcr) {
+    try {
+      const text = reflowPdfText(payload.fullText).join("\n");
+      if (text) {
+        const stored = await storeFile(Buffer.from(text, "utf8"), uploadFileKey("teks-ttd.txt"), "text/plain");
+        signedTextFromOcr = { key: stored.key, url: stored.url, sourceKey: signedKeyAtOcr, method: "ocr", at: new Date().toISOString(), chars: text.length };
+      }
+    } catch (err) {
+      logger.warn({ err, contractId: contract0.id }, "OCR: gagal menyimpan teks berkas bertanda tangan");
+    }
+  }
+
   // Panggilan AI bisa memakan puluhan detik — ambil ulang kontrak & periksa
   // status TERBARU sebelum menulis (mungkin sudah diajukan/dikunci/dihapus).
   const db = loadDB();
@@ -6913,6 +7122,7 @@ app.post("/api/contracts/:id/ocr", requireAuth, requirePerm("contract.edit"), oc
     }
   }
   contract.ocrText = payload.fullText;
+  if (signedTextFromOcr && signedSourceKeyOf(contract) === signedTextFromOcr.sourceKey) contract.signedText = signedTextFromOcr;
   contract.ocrSimulated = false;
   contract.updatedAt = new Date().toISOString();
 
@@ -12126,6 +12336,19 @@ process.on("unhandledRejection", (reason) => {
   logger.fatal({ err: reason }, "Unhandled promise rejection — process will exit");
   process.exit(1);
 });
+
+// Mati dengan rapi (docker stop / Ctrl+C / restart): saveDB() menulis ke Postgres di latar belakang, jadi tanpa ini
+// perubahan terakhir yang masih antre hilang begitu proses dihentikan. Batas 10 detik supaya tidak menggantung.
+let shuttingDown = false;
+for (const sig of ["SIGTERM", "SIGINT"] as const) {
+  process.on(sig, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info({ sig }, "Shutdown: menyelesaikan penulisan database yang tertunda…");
+    setTimeout(() => process.exit(1), 10_000).unref();
+    flushForShutdown().catch(() => false).finally(() => process.exit(0));
+  });
+}
 
 // Exported so api/index.ts (Vercel serverless entrypoint) can await full
 // route registration + DB hydration before handling the first request,

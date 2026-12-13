@@ -1,5 +1,42 @@
 # Changelog & Panduan Migrasi
 
+## [Unreleased #40] — Perbaikan: status kontrak "kembali ke Draft" setelah server restart
+
+### Masalah
+Kontrak yang sudah Arsip/Aktif (mis. setelah TTD digital) bisa kembali ke status lama (Draft) setelah server di-restart. Penyebab di `db.ts`: `saveDB()` menulis ke Postgres di latar belakang, dan daftar "baris yang sudah tersimpan" (`rowCache`, `categoriesSnapshot`, `settingsSnapshot`) diperbarui SEBELUM `COMMIT`. Bila transaksi gagal/rollback di tengah jalan (mis. koneksi Neon terputus, "Connection terminated unexpectedly"), baris yang batal tersimpan tetap dianggap sudah tersimpan, tidak pernah ditulis ulang, dan di database tetap versi lama — memori tampak benar sampai server restart. Tidak ada flush saat server dimatikan, dan karakter NUL (`\u0000`) dari teks PDF/OCR membuat transaksi gagal berulang.
+
+### Perubahan
+- Daftar "sudah tersimpan" kini diperbarui hanya SETELAH `COMMIT` berhasil; penulisan berikutnya yang berhasil otomatis ikut menyimpan perubahan yang tertunda.
+- Penulisan yang gagal dicoba ulang otomatis (jeda 5 dtk, bertambah, maks. 12 kali) memakai data terbaru; log menyebut tahap/tabel yang gagal.
+- Karakter NUL dibuang saat menyimpan (JSONB Postgres menolaknya).
+- Saat server dimatikan (SIGTERM/SIGINT: `docker stop`, Ctrl+C, restart) antrean penulisan diselesaikan dulu (maks. 10 dtk).
+- Uji: `TEST_DATABASE_URL=postgresql://… npx tsx scripts/db-persistence-test.ts` (memakai database uji KOSONG — skrip ini menghapus tabelnya).
+- Perbaikan ini mencegah kehilangan berikutnya; data yang sudah telanjur tidak tersimpan tidak bisa dipulihkan oleh kode.
+
+## [Unreleased #40] — Pengaman: kontrak bertanda tangan tidak boleh kembali ke Draft
+
+### Perubahan
+- **`status-guard.ts` + `db.saveDB`**: sebelum data disimpan, kontrak yang statusnya turun dari "sudah bertanda tangan" (Arsip, Distribusi, Aktif, TidakAktif, Archived, Terminated) ke "sebelum tanda tangan" (Draft, OnReview, ApprovedInternal, ReviewEksternal, FinalReview, FullyApproved) dikembalikan ke status sebelumnya, dan kejadiannya dicatat di log (`PENGAMAN STATUS: …`) lengkap dengan jejak pemanggil (stack) untuk melacak penyebabnya. Alur maju yang sah tidak terpengaruh. Uji: `npx tsx scripts/status-guard-test.ts`.
+- **`scripts/repair-signed-status.ts`**: memulihkan kontrak yang sudah terlanjur kembali ke Draft padahal sudah bertanda tangan (DRY-RUN bawaan; pemulihan satu kontrak lewat `--id <nomor> --apply`, tercatat di audit trail).
+
+## [Unreleased #39] — Bandingkan dengan Dokumen: pembanding wajib Aktif, teks dari berkas bertanda tangan
+
+### Perubahan
+- **Pembanding wajib berstatus Aktif.** Daftar pilihan "Bandingkan dengan Dokumen…" hanya berisi dokumen sejenis yang Aktif; dokumen yang sedang dibuka boleh status apa saja (mis. Draft dibandingkan dengan kontrak Aktif). Server menolak pembanding non-Aktif (409 `COMPARE_TARGET_NOT_ACTIVE`). Berkas `.docx` unggahan pembanding tidak berubah.
+- **Kontrak Aktif dibandingkan memakai isi berkas BERTANDA TANGAN** (`masterPdfUrl`: scan TTD basah / PDF final TTD digital), bukan draft di sistem — berlaku untuk dokumen template maupun upload. Dokumen yang belum Aktif tetap memakai draft kerjanya.
+- **Teks dibaca otomatis** di latar belakang saat TTD basah diunggah dan saat TTD digital diterbitkan: PDF digital dibaca langsung dari teks PDF (tanpa AI); scan dibaca OCR (Gemini). Hasil disimpan sebagai `.txt` di penyimpanan, kontrak hanya menyimpan rujukannya (`contract.signedText`). Pasal, `ocrText`, status, dan berkas bertanda tangan tidak diubah.
+- Kontrak Aktif yang belum dibaca (mis. kontrak lama) diberi label "Belum di-OCR" dan tombol **Jalankan OCR** langsung di daftar pilihan (juga di Matriks Sandingan bila perlu) — `POST /api/contracts/:id/signed-text`. OCR biasa (`POST /api/contracts/:id/ocr`) yang membaca berkas bertanda tangan kini ikut mengisi teks ini, jadi kontrak yang sudah di-OCR tidak tertulis "Belum di-OCR". Hasil baca terikat ke berkasnya: bila berkas bertanda tangan diganti, hasil lama otomatis tidak dipakai.
+- **Aktif vs Aktif**: kolom kiri otomatis kontrak yang lebih lama (tanggal mulai), judul kolom "Kontrak Lama" / "Kontrak Baru".
+- Kaki Matriks Sandingan menyebut sumber teks tiap kolom, dengan peringatan bila teks berasal dari OCR.
+- **Matriks hanya berisi Pasal** (gaya JDIH): pembukaan/identitas dokumen, komparisi para pihak, judul Bab, dan blok tanda tangan setelah kalimat "Demikian …" tidak lagi masuk matriks. Label lokasi dirinci sampai ayat/angka/huruf ("Pasal 2 ayat (1)", "Pasal 1 angka 4", "Pasal 2 ayat (2) huruf a"); penanda nomornya dipindah dari teks ke label. Dokumen yang judul Pasal-nya tidak terdeteksi tetap ditampilkan utuh dengan peringatan. Uji: `npx tsx scripts/narrative-pasal-test.ts`.
+- **Deteksi Pasal untuk dokumen tanpa tulisan "Pasal N"**: dokumen buatan sistem hanya mencetak judul pasal, dan dokumen Word sering memakai penomoran otomatis. Untuk matriks, `.docx` kini dibaca seperti tampilannya (`docx-compare-text.ts`: penomoran otomatis dirender, content control pasal sistem → "Pasal N", kop/pembukaan/tanda tangan di luar pasal tidak diambil). Teks PDF bertanda tangan tanpa "Pasal N" memakai judul pasal kontrak di sistem sebagai penanda (`anchorClauseTitles`). Blok tanda tangan ("PIHAK PERTAMA PIHAK KEDUA" dan baris pendek sesudahnya) tidak masuk matriks. Uji: `npx tsx scripts/docx-compare-text-test.ts`.
+- **Draft hasil konversi PDF → Word** (tanpa content control & tanpa "Pasal N"): judul pasal dikenali dari gaya judul Word (Heading N yang paling sering dipakai); teks di kotak teks/watermark ("CONTROLLED COPY") tidak terbaca; keterangan "Rangkap 1 dari 2"/"METERAI" dan kolom tanda tangan tidak masuk matriks.
+- **Blok tanda tangan tidak lagi menempel ke pasal terakhir.** Teks PDF sering menyambung kolom tanda tangan ke paragraf pasal terakhir ("Rangkap tunggal — bermeterai … PIHAK PERTAMA PIHAK KEDUA METERAI Rp10.000 ( BP ) ( … )"). Berlaku untuk dokumen template maupun upload: teks dipotong di penanda tanda tangan (pola ketat — huruf kapital/pola khusus, sehingga kalimat seperti "bea meterai ditanggung …" tetap utuh). Untuk kontrak yang punya daftar pasal di sistem, paragraf sesudah pasal terakhir yang tidak berbagi kata dengan isi pasal itu dan tidak berbentuk kalimat juga dibuang.
+- **Bahasa berbeda**: bahasa tiap kolom dideteksi. Bila draft sudah diterjemahkan oleh sistem (pasal punya `titleEn`/`contentEn`) dan bahasanya beda dengan kontrak pembanding, kolom kanan memakai teks pasal di sistem dalam bahasa pembanding (keterangan sumber menyebutnya). Bila tidak bisa, matriks menampilkan peringatan bahasa berbeda.
+
+### Data & migrasi
+- Field opsional baru `contract.signedText`. Tidak perlu migrasi. Uji: `npx tsx scripts/signed-text-test.ts`.
+
 ## [Unreleased #38] — Matriks Sandingan gaya JDIH: Identitas Dokumen, "Diubah" satu baris, implikasi spesifik
 
 ### Perubahan

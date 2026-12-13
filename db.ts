@@ -4,6 +4,10 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { logger } from "./logger.js";
+import { StatusGuard } from "./status-guard.js";
+
+// Kontrak yang sudah bertanda tangan tidak boleh turun kembali ke Draft/Review (lihat status-guard.ts).
+const statusGuard = new StatusGuard();
 
 // ES module imports execute before the importing module's own top-level code
 // (server.ts's `dotenv.config()` runs too late for this file), so this must
@@ -151,6 +155,16 @@ async function bootstrapSchema(client: PoolClient) {
 }
 
 // --- In-memory cache + row-level diff tracking --------------------------
+// JSONB Postgres MENOLAK karakter NUL (\u0000) di string ("unsupported Unicode escape sequence") — teks hasil
+// baca PDF/OCR kadang membawanya. Satu baris seperti itu membuat SELURUH transaksi gagal berulang-ulang, jadi NUL
+// dibuang saat menyerialisasi (selalu lewat fungsi ini, termasuk untuk pembanding perubahan baris).
+function toJson(value: unknown): string {
+  return JSON.stringify(value, (_k, v) => (typeof v === "string" && v.includes("\u0000") ? v.replace(/\u0000/g, "") : v));
+}
+
+// rowCache/categoriesSnapshot/settingsSnapshot = apa yang SUDAH TERSIMPAN di Postgres. Hanya boleh diperbarui
+// SETELAH COMMIT berhasil: bila diperbarui lebih awal lalu transaksi gagal/rollback, baris itu dianggap sudah
+// tersimpan padahal tidak, tidak pernah ditulis ulang, dan hilang (status kembali ke versi lama) saat server restart.
 const rowCache = new Map<string, Map<string, string>>();
 let categoriesSnapshot = "";
 let settingsSnapshot = new Map<string, string>();
@@ -162,20 +176,20 @@ async function hydrateFromPostgres(): Promise<any> {
   for (const spec of COLLECTIONS) {
     const { rows } = await pool.query(`SELECT "${spec.key}" AS id, data FROM ${spec.table} ORDER BY seq ASC`);
     data[spec.prop] = rows.map((r) => r.data);
-    rowCache.set(spec.table, new Map(rows.map((r) => [String(r.id), JSON.stringify(r.data)])));
+    rowCache.set(spec.table, new Map(rows.map((r) => [String(r.id), toJson(r.data)])));
   }
 
   const catRows = (await pool.query(`SELECT "tenantId", name FROM categories ORDER BY "tenantId", sort_order ASC`)).rows;
   for (const r of catRows) {
     (data.categoriesByTenant[r.tenantId] ||= []).push(r.name);
   }
-  categoriesSnapshot = JSON.stringify(data.categoriesByTenant);
+  categoriesSnapshot = toJson(data.categoriesByTenant);
 
   const settingsRows = (await pool.query(`SELECT "tenantId", data FROM settings`)).rows;
   settingsSnapshot = new Map();
   for (const r of settingsRows) {
     data.settingsByTenant[r.tenantId] = r.data;
-    settingsSnapshot.set(r.tenantId, JSON.stringify(r.data));
+    settingsSnapshot.set(r.tenantId, toJson(r.data));
   }
 
   const newestFirst = (field: string) => (a: any, b: any) =>
@@ -185,12 +199,13 @@ async function hydrateFromPostgres(): Promise<any> {
   return data;
 }
 
-async function persistCollection(client: PoolClient, spec: ColSpec, items: any[]) {
+/** Menulis baris yang berubah. TIDAK mengubah rowCache — hasilnya (`next`) dipasang pemanggil setelah COMMIT. */
+async function persistCollection(client: PoolClient, spec: ColSpec, items: any[]): Promise<Map<string, string>> {
   const prev = rowCache.get(spec.table) ?? new Map<string, string>();
   const next = new Map<string, string>();
   for (const item of items) {
     const id = String(item[spec.key]);
-    const json = JSON.stringify(item);
+    const json = toJson(item);
     next.set(id, json);
     if (prev.get(id) !== json) {
       await client.query(
@@ -199,23 +214,27 @@ async function persistCollection(client: PoolClient, spec: ColSpec, items: any[]
         [id, json],
       );
     }
-    prev.delete(id);
   }
   for (const removedId of prev.keys()) {
-    await client.query(`DELETE FROM ${spec.table} WHERE "${spec.key}" = $1`, [removedId]);
+    if (!next.has(removedId)) await client.query(`DELETE FROM ${spec.table} WHERE "${spec.key}" = $1`, [removedId]);
   }
-  rowCache.set(spec.table, next);
+  return next;
 }
 
 async function persistToPostgres(data: any) {
   const client = await pool.connect();
+  let stage = "BEGIN";
   try {
     await client.query("BEGIN");
+    const nextRows = new Map<string, Map<string, string>>();
     for (const spec of COLLECTIONS) {
-      await persistCollection(client, spec, data[spec.prop] || []);
+      stage = spec.table;
+      nextRows.set(spec.table, await persistCollection(client, spec, data[spec.prop] || []));
     }
 
-    const catJson = JSON.stringify(data.categoriesByTenant || {});
+    stage = "categories";
+    const catJson = toJson(data.categoriesByTenant || {});
+    let nextCategories = categoriesSnapshot;
     if (catJson !== categoriesSnapshot) {
       await client.query("DELETE FROM categories");
       for (const [tid, names] of Object.entries(data.categoriesByTenant || {})) {
@@ -227,12 +246,13 @@ async function persistToPostgres(data: any) {
           );
         }
       }
-      categoriesSnapshot = catJson;
+      nextCategories = catJson;
     }
 
+    stage = "settings";
     const nextSettings = new Map<string, string>();
     for (const [tid, obj] of Object.entries(data.settingsByTenant || {})) {
-      const json = JSON.stringify(obj);
+      const json = toJson(obj);
       nextSettings.set(tid, json);
       if (settingsSnapshot.get(tid) !== json) {
         await client.query(
@@ -241,16 +261,20 @@ async function persistToPostgres(data: any) {
           [tid, json],
         );
       }
-      settingsSnapshot.delete(tid);
     }
     for (const removedTid of settingsSnapshot.keys()) {
-      await client.query(`DELETE FROM settings WHERE "tenantId" = $1`, [removedTid]);
+      if (!nextSettings.has(removedTid)) await client.query(`DELETE FROM settings WHERE "tenantId" = $1`, [removedTid]);
     }
-    settingsSnapshot = nextSettings;
 
+    stage = "COMMIT";
     await client.query("COMMIT");
+    // Baru di sini "yang tersimpan" dianggap berubah.
+    for (const [table, rows] of nextRows) rowCache.set(table, rows);
+    categoriesSnapshot = nextCategories;
+    settingsSnapshot = nextSettings;
   } catch (err) {
-    await client.query("ROLLBACK");
+    try { await client.query("ROLLBACK"); } catch { /* koneksi sudah putus */ }
+    (err as any).persistStage = stage;
     throw err;
   } finally {
     client.release();
@@ -262,20 +286,70 @@ export function loadDB() {
   return cache;
 }
 
+// Penulisan yang gagal (koneksi putus, Neon bangun dari tidur, dsb.) dicoba ulang otomatis dengan jeda bertambah,
+// memakai data TERBARU di memori — tidak perlu menunggu ada perubahan lain. Penulisan berikutnya yang berhasil
+// juga otomatis menyimpan perubahan yang tertunda karena rowCache hanya diperbarui setelah COMMIT.
+const RETRY_BASE_MS = Number(process.env.PERSIST_RETRY_MS) || 5000;
+const RETRY_MAX_ATTEMPTS = 12;
+let retryTimer: NodeJS.Timeout | null = null;
+
+function schedulePersistRetry(attempt: number) {
+  if (retryTimer || attempt > RETRY_MAX_ATTEMPTS) {
+    if (attempt > RETRY_MAX_ATTEMPTS) logger.error("Postgres: penyimpanan masih gagal setelah beberapa kali dicoba ulang — data di memori BELUM tersimpan. Periksa koneksi database lalu restart HANYA setelah tersimpan.");
+    return;
+  }
+  const delay = Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), 60_000);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    writeChain = writeChain
+      .then(() => persistToPostgres(cache))
+      .then(() => { logger.info({ attempt }, "Postgres: penyimpanan tertunda berhasil dicoba ulang"); })
+      .catch((err) => {
+        logger.error({ err, stage: (err as any)?.persistStage, attempt }, "Postgres: percobaan ulang penyimpanan gagal");
+        schedulePersistRetry(attempt + 1);
+      });
+  }, delay);
+  retryTimer.unref?.();
+}
+
 export function saveDB(data: any) {
+  // Pengaman: status kontrak bertanda tangan tidak boleh mundur ke Draft/Review. Bila ada kode yang mencobanya,
+  // status dikembalikan dan jejak pemanggilnya dicatat di log untuk dilacak.
+  for (const r of statusGuard.enforce(data?.contracts)) {
+    logger.error({ ...r, stack: new Error("status mundur").stack }, `PENGAMAN STATUS: kontrak ${r.contractNumber || r.contractId} mencoba turun dari ${r.from} ke ${r.to} — dibatalkan, status tetap ${r.from}`);
+  }
   cache = data;
   // Serialize writes so concurrent saveDB() calls persist in the order they
   // were made, and one failed write doesn't break every write after it.
   writeChain = writeChain
     .then(() => persistToPostgres(data))
     .catch((err) => {
-      logger.error({ err }, "Postgres persistence failed for a saveDB() call — in-memory state may now be ahead of the database until the next successful write");
+      logger.error({ err, stage: (err as any)?.persistStage }, "Postgres persistence failed for a saveDB() call — in-memory state is ahead of the database; will retry automatically");
+      schedulePersistRetry(1);
     });
 }
 
 // Exposed only for graceful shutdown / the standalone migration script.
 export async function flushPendingWrites(): Promise<void> {
   await writeChain;
+}
+
+/**
+ * Untuk mematikan server dengan rapi (docker stop / Ctrl+C): selesaikan antrean penulisan, lalu bila ada penulisan
+ * yang sempat gagal dan masih menunggu dicoba ulang, coba SEKALI LAGI sekarang sebelum proses berhenti.
+ */
+export async function flushForShutdown(): Promise<boolean> {
+  await writeChain;
+  if (!retryTimer) return true;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  try {
+    await persistToPostgres(cache);
+    return true;
+  } catch (err) {
+    logger.error({ err, stage: (err as any)?.persistStage }, "Shutdown: penulisan tertunda ke Postgres tetap gagal — perubahan terakhir di memori TIDAK tersimpan");
+    return false;
+  }
 }
 
 async function getMeta(k: string): Promise<string | null> {
@@ -333,6 +407,7 @@ export async function initDB(seedFn: () => any) {
   const { rows } = await pool.query(`SELECT COUNT(*)::int AS c FROM tenants`);
   if (rows[0].c > 0) {
     cache = await hydrateFromPostgres();
+    statusGuard.seed(cache?.contracts);
     await setMeta("schema_version", "2");
     logger.info("Loaded existing Postgres database");
     return;
@@ -360,6 +435,7 @@ export async function initDB(seedFn: () => any) {
   delete seed.settings;
 
   cache = seed;
+  statusGuard.seed(cache?.contracts);
   await persistToPostgres(seed);
   await setMeta("schema_version", "2");
   logger.info("Seeded new multi-tenant Postgres database");
